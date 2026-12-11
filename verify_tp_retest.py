@@ -44,8 +44,10 @@ KNOWN LIMITATIONS (documented, not fixed here):
     at i. The sim guard prevents any fill before the entry bar.
   * breakout trigger text is formatted "%.0f", so breach levels are rounded
     to the dollar.
-  * daily trend in backtest.run_backtest uses `df_day.index.date <= bar_date`
-    → the current day's FULL candle (look-ahead). See BT_DAILY_COMPLETED_ONLY.
+  * daily trend in backtest.run_backtest follows BT_DAILY_MODE. Before
+    2026-12-12 the default was legacy (`df_day.index.date <= bar_date`, the
+    current day's FULL candle = look-ahead); it is now partial (live-equivalent).
+    `_meta.daily_mode` records which one produced a result.
   * exits use backtest.simulate_trade_on_bar on H1, not the live paper
     engine (M30). Since 2026-10 the backtest default is MOMENTUM_HOLD_EXIT=1,
     the same switch as paper: TP1 arms breakeven + trail and fixed TP2 is

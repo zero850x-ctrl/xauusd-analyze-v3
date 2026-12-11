@@ -1,5 +1,10 @@
 # Walk-Forward Review 2026-09-08 — limit-fill verification + live mode gating
 
+> **2026-12-12 更新：** 本文 breakout 數字（PF 1.87 / 1.94）係喺 legacy 日線模式（當日完整 K 線 = look-ahead）下跑出嚟。
+> 用同 live 一致嘅 partial 模式重跑，breakout 兩段 E(R) 得 +0.02 ~ +0.05R、PF 0.95–1.02，
+> 見 [daily-lookahead-walkforward-2026-12-12.md](daily-lookahead-walkforward-2026-12-12.md)。
+> 下面「breakout = 真實 edge」嘅結論唔再成立；限價模式（boundary 等）喺 look-ahead 下都已經冇 edge，嗰部分結論唔變。
+
 Source: claude-fable-5-1 recommendation → Cursor 3-model review (2 rounds).
 
 ## 動機

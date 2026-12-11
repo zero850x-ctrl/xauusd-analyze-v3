@@ -203,7 +203,7 @@ LIMIT_ORDER_MAX_BARS = 48  # 48 H1 bars = 2 days; 48 M30 bars = 1 day
 # ALIGNED gate / priority). BT_DAILY_COMPLETED_ONLY=1 restricts the daily
 # window to completed days (`< bar_date`). Default stays 0 so existing
 # baselines are not silently re-based; flip the default once the walk-forward
-# numbers have been re-run under it.
+# numbers have been re-run under it. (Flipped 2026-12-12 — see daily_mode().)
 DAILY_TREND_COMPLETED_ONLY = os.environ.get('BT_DAILY_COMPLETED_ONLY', '0') == '1'
 # 2026-10-03 muse review HIGH3: exit-model parity with paper_trade.py.
 # Paper defaults MOMENTUM_HOLD_EXIT=1 (TP1 arms a BE/trail tail, fixed TP2
@@ -247,6 +247,9 @@ DAILY_TREND_PARTIAL_CANDLE = os.environ.get('BT_DAILY_PARTIAL_CANDLE', '0') == '
 # Prefer BT_DAILY_MODE=legacy|completed|partial. Legacy env BT_DAILY_COMPLETED_ONLY
 # and BT_DAILY_PARTIAL_CANDLE are still honoured when BT_DAILY_MODE is unset;
 # if both legacy env flags are 1, partial wins (same as before).
+# 2026-12-12: default flipped legacy → partial after the walk-forward re-run
+# (references/daily-lookahead-walkforward-2026-12-12.md). Legacy now needs an
+# explicit BT_DAILY_MODE=legacy — BT_DAILY_COMPLETED_ONLY=0 no longer means legacy.
 _VALID_DAILY_MODES = frozenset(('legacy', 'completed', 'partial'))
 
 
@@ -264,7 +267,7 @@ def daily_mode():
         return 'partial'
     if completed:
         return 'completed'
-    return 'legacy'
+    return 'partial'
 
 
 # Backward compat for harnesses that read these booleans in _meta JSON.
@@ -916,7 +919,8 @@ def daily_window_for(df_day, bar_date, mode=None):
 
     mode='legacy'    → includes bar_date's own (full) candle (look-ahead).
     mode='completed' → days strictly before bar_date.
-    mode=None        → follow daily_mode() / env flags.
+    mode=None        → follow daily_mode() / env flags; partial (the default)
+                       raises — it needs intraday bars, use daily_window_at.
     """
     if df_day is None:
         return None
@@ -966,8 +970,9 @@ def daily_window_at(df_day, df_bars, bar_idx, bar_date):
         return None
     if daily_mode() == 'partial':
         if df_bars is None or bar_idx is None:
-            # Caller omitted intraday context — fall back to legacy (documented).
-            return daily_window_for(df_day, bar_date, mode='legacy')
+            # No intraday context to build the partial row — completed days only,
+            # never the full current-day candle (that is the look-ahead).
+            return daily_window_for(df_day, bar_date, mode='completed')
         return partial_daily_window(df_day, df_bars, bar_idx)
     return daily_window_for(df_day, bar_date)
 

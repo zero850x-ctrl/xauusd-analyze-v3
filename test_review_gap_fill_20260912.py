@@ -51,8 +51,17 @@ def test_daily_window_follows_env_mode():
     try:
         for k in keys:
             os.environ.pop(k, None)
-        assert bt.daily_mode() == "legacy"
-        assert len(bt.daily_window_for(_df_day(), dt.date(2026, 9, 10))) == 3
+        # 2026-12-12: default is partial (live-equivalent), not legacy
+        assert bt.daily_mode() == "partial"
+        try:
+            bt.daily_window_for(_df_day(), dt.date(2026, 9, 10))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("daily_window_for must refuse partial — it needs daily_window_at")
+
+        os.environ["BT_DAILY_COMPLETED_ONLY"] = "0"  # no longer an alias for legacy
+        assert bt.daily_mode() == "partial"
 
         os.environ["BT_DAILY_COMPLETED_ONLY"] = "1"
         assert bt.daily_mode() == "completed"
