@@ -89,13 +89,15 @@ def test_daily_mode_explicit_and_legacy_env():
         os.environ.pop("BT_DAILY_MODE", None)
         os.environ.pop("BT_DAILY_COMPLETED_ONLY", None)
         os.environ.pop("BT_DAILY_PARTIAL_CANDLE", None)
-        assert bt.daily_mode() == "legacy"
+        assert bt.daily_mode() == "partial"
         os.environ["BT_DAILY_COMPLETED_ONLY"] = "1"
         assert bt.daily_mode() == "completed"
         os.environ["BT_DAILY_PARTIAL_CANDLE"] = "1"
         assert bt.daily_mode() == "partial"
         os.environ["BT_DAILY_MODE"] = "completed"
         assert bt.daily_mode() == "completed"
+        os.environ["BT_DAILY_MODE"] = "legacy"
+        assert bt.daily_mode() == "legacy"
     finally:
         for k, v in saved.items():
             if v is None:
@@ -172,6 +174,18 @@ def test_partial_mode_grows_intraday_synthetic():
         assert float(w0["Close"].iloc[-1]) != float(w3["Close"].iloc[-1])
     finally:
         os.environ.pop("BT_DAILY_MODE", None)
+
+
+def test_partial_without_intraday_context_falls_back_to_completed():
+    """No df_bars/bar_idx → completed days only, never the full current-day candle."""
+    idx = pd.to_datetime(["2026-09-08", "2026-09-09", "2026-09-10", "2026-09-11"])
+    df_day = pd.DataFrame({"Close": [1.0, 2.0, 3.0, 4.0]}, index=idx)
+    os.environ["BT_DAILY_MODE"] = "partial"
+    try:
+        w = bt.daily_window_at(df_day, None, None, dt.date(2026, 9, 10))
+    finally:
+        os.environ.pop("BT_DAILY_MODE", None)
+    assert list(w["Close"]) == [1.0, 2.0], list(w["Close"])
 
 
 def test_daily_window_for_called_more_than_once_per_date():
