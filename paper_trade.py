@@ -888,6 +888,21 @@ MART_HOLD_MINUTES = 10        # snapshot close at ~10 min hold
 # spread is ~$0.20-0.40; the honest replay showed spread alone flips the 60-day
 # result from +$107 to -$290, so a sim that ignores it cannot validate an edge.
 MART_COST_PER_OZ = float(os.environ.get("MART_COST_PER_OZ", "0.30"))
+# Equity floor: stop opening new positions once equity falls through this.
+# 2026-12-07: 105 trades showed the signal itself is negative-expectancy
+# (flat-to-base-lot still -$80), so the doubling is not the cause. The floor
+# caps further loss while keeping the observation book; closes still happen.
+# Set MART_EQUITY_FLOOR="" to disable.
+def _mart_equity_floor():
+    raw = os.environ.get("MART_EQUITY_FLOOR", "-150")
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        v = float(raw)
+    except ValueError:
+        print(f"⚠️ [馬丁] MART_EQUITY_FLOOR={raw!r} 唔係數字 — 用 -150")
+        return -150.0
+    return v if v < 0 else None
 # True 3-level martingale: after a loss at the top level, reset to level 0
 # (the streak counter keeps running for stats). Previously the sim stayed at
 # 0.04 indefinitely — a 10-loss streak meant 8 trades at 4× size.
@@ -1380,19 +1395,26 @@ def run_martingale_cycle(data):
                       "(option B 2026-09-18；MART_ALIGNED_OFF=1 可關)")
                 _shadow_open(st, s_time, price)
             else:
-                level = st.get("level", 0)
-                lot = MART_LOT0 * 2 ** level
-                st["open"] = {
-                    "signal_time": s_time,
-                    "open_time": now.isoformat(),
-                    "entry": price,
-                    "signal_close": s_close,
-                    "lot": lot,
-                    "level": level,
-                }
-                st["last_signal_time"] = s_time
-                ref = f" (bar close ${s_close:.1f})" if s_close is not None else ""
-                print(f"[馬丁] 🎯 S3 反彈確認 → 現價 ${price:.1f}{ref} 開 級{level+1} (lot {lot:.2f})")
+                floor = _mart_equity_floor()
+                if floor is not None and st.get("equity_usd", 0.0) <= floor:
+                    st["last_signal_time"] = s_time
+                    st["n_blocked_equity_floor"] = st.get("n_blocked_equity_floor", 0) + 1
+                    print(f"[馬丁] 🛑 equity ${st['equity_usd']:+.2f} ≤ 上限 ${floor:.0f} — 唔開新倉")
+                    _shadow_open(st, s_time, price)
+                else:
+                    level = st.get("level", 0)
+                    lot = MART_LOT0 * 2 ** level
+                    st["open"] = {
+                        "signal_time": s_time,
+                        "open_time": now.isoformat(),
+                        "entry": price,
+                        "signal_close": s_close,
+                        "lot": lot,
+                        "level": level,
+                    }
+                    st["last_signal_time"] = s_time
+                    ref = f" (bar close ${s_close:.1f})" if s_close is not None else ""
+                    print(f"[馬丁] 🎯 S3 反彈確認 → 現價 ${price:.1f}{ref} 開 級{level+1} (lot {lot:.2f})")
 
     # ---- 3. Status line ----
     n = st["n_wins"] + st["n_losses"]
