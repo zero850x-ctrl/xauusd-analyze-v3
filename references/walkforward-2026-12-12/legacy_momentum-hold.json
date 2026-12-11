@@ -1,0 +1,48 @@
+{
+  "train": {
+    "span": "2024-07-22 → 2025-09-30",
+    "bars": 6896,
+    "modes": {
+      "breakout": {
+        "trades": 65,
+        "win_rate": 53.8,
+        "expectancy_R": 0.101,
+        "t_R": 0.67,
+        "expectancy_$": 1.22,
+        "pf": 1.06,
+        "max_dd_$": 309.83,
+        "net_$": 79.39,
+        "avg_win_$": 40.97,
+        "avg_loss_$": -45.15
+      }
+    }
+  },
+  "test": {
+    "span": "2025-09-30 → 2026-12-11",
+    "bars": 6897,
+    "modes": {
+      "breakout": {
+        "trades": 67,
+        "win_rate": 58.2,
+        "expectancy_R": 0.134,
+        "t_R": 1.02,
+        "expectancy_$": 8.17,
+        "pf": 1.16,
+        "max_dd_$": 571.12,
+        "net_$": 547.62,
+        "avg_win_$": 99.68,
+        "avg_loss_$": -119.28
+      }
+    }
+  },
+  "_meta": {
+    "harness": "walkforward_mode_analysis.py",
+    "git_head": "51654fe",
+    "daily_mode": "legacy",
+    "exit_model": "momentum-hold",
+    "bars": 13793,
+    "period": "2024-07-22 00:00:00-04:00 .. 2026-12-11 16:00:00-05:00",
+    "spread_per_side": 0.15,
+    "generated_utc": "2026-12-11T21:33:49Z"
+  }
+}
