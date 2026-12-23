@@ -17,7 +17,11 @@ try:
 except Exception:
     pass
 
+# These cases exercise the optional three-level protocol, including dormancy.
+# The fixed-size default and switching with a position open are tested separately.
+os.environ["MART_FIXED_LOT"] = "0"
 import paper_trade as pt
+assert not pt.MART_FIXED_LOT
 
 # ---------- 用 temp state 檔 ----------
 tmpdir = tempfile.mkdtemp()
@@ -34,8 +38,12 @@ def aligned_setup(direction="BUY", severity="ALIGNED"):
 
 
 def fresh_data(signal=False, bar_time=None, entry=None, price=None, setups=None):
-    d = {"price": price}
-    d["rebound_martingale"] = {"signal": signal, "bar_time": bar_time, "entry": entry}
+    now = pt._mart_now()
+    d = {"price": price, "intraday_source": "TradingView (OANDA:XAUUSD)",
+         "generated_at": now.isoformat(), "price_bar_time": (now - timedelta(minutes=5)).isoformat(),
+         "m15_source": "TradingView (OANDA:XAUUSD)"}
+    d["rebound_martingale"] = {"signal": signal, "bar_time": bar_time, "entry": entry,
+                               "bar_time_utc": (now - timedelta(minutes=20)).isoformat()}
     # option B (2026-09-18): the martingale only opens while the main strategy
     # shows an ALIGNED setup in the SAME direction. Default to one so the engine
     # tests below keep exercising the ordinary open path; pass setups=[] to test
@@ -325,9 +333,9 @@ def test_env_flag_parsing():
     for val, want in (("0", 1), ("1", 0), ("true", 1)):
         r = subprocess.run(
             [sys.executable, "-c", "import paper_trade as p; print(int(p.MART_REQUIRE_ALIGNED))"],
-            env={**os.environ, "MART_ALIGNED_OFF": val,
+            env={**os.environ, "MART_ALIGNED_OFF": val, "PYTHONUTF8": "1",
                  "XAUUSD_PAPER_MARTINGALE": pt.MARTINGALE_PATH},
-            capture_output=True, text=True, cwd=repo)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=repo)
         assert r.stdout.strip() == str(want), \
             f"MART_ALIGNED_OFF={val!r} → {r.stdout!r} (only literal '1' disables) {r.stderr[-300:]}"
 
@@ -345,9 +353,9 @@ def test_env_flag_parsing():
         r = subprocess.run(
             [sys.executable, "-c",
              "import paper_trade as p; print(repr(p.MART_STALE_LEVEL_HOURS))"],
-            env={**os.environ, "MART_STALE_LEVEL_HOURS": val,
+            env={**os.environ, "MART_STALE_LEVEL_HOURS": val, "PYTHONUTF8": "1",
                  "XAUUSD_PAPER_MARTINGALE": pt.MARTINGALE_PATH},
-            capture_output=True, text=True, cwd=repo)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=repo)
         # the fallback warning is printed to stdout too — compare the last line
         got = (r.stdout.strip().splitlines() or [""])[-1]
         assert got == repr(want), \

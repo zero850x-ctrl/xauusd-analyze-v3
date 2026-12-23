@@ -278,6 +278,8 @@ def _seed_once(module_flags):
              "stop_loss": "$4420", "tp1": "$4380 (1:1 RR, 止賺 1/3)",
              "tp2": "$4360 (2:1 RR, 止賺 1/3)"}
     data = {"setups": [setup], "price": ENTRY, "atr_30m": ATR,
+            "intraday_source": "TradingView (OANDA:XAUUSD)",
+            "price_bar_time": (now - timedelta(minutes=5)).isoformat(),
             "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "date": now.astimezone(pt.HKT).strftime("%Y-%m-%d")}
     try:

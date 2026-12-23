@@ -213,6 +213,13 @@ def _buy_setup(pattern="Bull Flag", mode="breakout", entry=3400):
     }
 
 
+def _spot_report(date, price, atr):
+    now = datetime.now(timezone.utc)
+    return {"date": date, "price": price, "atr_30m": atr,
+            "intraday_source": "TradingView (OANDA:XAUUSD)", "generated_at": now.isoformat(),
+            "price_bar_time": (now - timedelta(minutes=5)).isoformat()}
+
+
 def _run_seed(log, setups, date="2026-08-24"):
     saved = []
     orig = {
@@ -228,7 +235,7 @@ def _run_seed(log, setups, date="2026-08-24"):
     pt._daily_loss_r = lambda _log: 0
     pt.discipline_check = lambda *a, **k: (True, "ok")
     try:
-        ok = pt.seed_trades({"date": date, "price": 3405, "atr_30m": 20}, setups)
+        ok = pt.seed_trades(_spot_report(date, 3405, 20), setups)
         return ok, saved[-1] if saved else log
     finally:
         pt.load_log = orig["load"]
@@ -323,8 +330,7 @@ def test_seed_refuses_fixture_entry_far_from_price():
     pt._daily_loss_r = lambda _log: 0
     pt.discipline_check = lambda *a, **k: (True, "ok")
     try:
-        ok = pt.seed_trades({"date": "2026-08-24", "price": 4332.78, "atr_30m": 13.4},
-                            [_buy_setup()])
+        ok = pt.seed_trades(_spot_report("2026-08-24", 4332.78, 13.4), [_buy_setup()])
     finally:
         pt.load_log = orig["load"]
         pt.save_log = orig["save"]

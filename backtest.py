@@ -19,6 +19,7 @@ Usage:
   python3 backtest.py --days 1825        # Daily (5 years)
   python3 backtest.py --json             # JSON output
   python3 backtest.py --by-pattern       # per-pattern breakdown
+  python3 backtest.py --entry-stats      # realized R, MFE/MAE by entry context
   python3 backtest.py --equity-curve     # equity curve CSV
 
 Requires: analyze_v3.py in same directory (imports all detection functions).
@@ -34,6 +35,12 @@ import ta
 # ── Import everything from analyze_v3 ──────────────────────────
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
+from xauusd_accounting import (CONTRACT_MULTIPLIER, SLIPPAGE_TICKS, EntryControls, SetupPrices,
+                               price_contract_ok, price_text, price_units)
+from xauusd_diagnostics import (
+    UNKNOWN, entry_breakdown, entry_session, excursion_fields, format_breakdown,
+    update_excursions,
+)
 from analyze_v3 import (
     add_indicators,
     find_swings_ordered,
@@ -186,12 +193,8 @@ MAX_BARS_HELD = 100  # ≈2 days on M30, ~4 days on H1, ~100 days on Daily
 # Position sizes (micro lots)
 POS_FULL = 0.03
 POS_HALF = 0.01
-# Contract size: 1 micro lot = $1 per $1 price move (simplified)
-# XAUUSD: 1 micro lot (0.01) ≈ $0.01 per $1 move → use $1 per point per 1.0 lot
-# For simplicity: PnL = (exit - entry) * position_size * 100
-CONTRACT_MULTIPLIER = 100  # $ per $1 move per 1.0 lot
+# XAUUSD: 0.01 lot = 1 oz. Use the same contract size as the signal report.
 # P2 FIX: slippage & commission model for realistic backtest results
-SLIPPAGE_TICKS = 0.15  # $0.15 per side — gold bid-ask spread
 COMMISSION_PER_TRADE = 0.0  # $0 commission (broker uses spread only)
 # 2026-09-08 walk-forward review: limit-style entries (boundary/pullback/fib/
 # fib0786) must trade at their level before being counted. An order that never
@@ -219,6 +222,11 @@ DAILY_TREND_COMPLETED_ONLY = os.environ.get('BT_DAILY_COMPLETED_ONLY', '0') == '
 BT_MAX_CONCURRENT = int(os.environ.get('BT_MAX_CONCURRENT', '1') or 1)
 if BT_MAX_CONCURRENT < 1:
     BT_MAX_CONCURRENT = 1
+
+# Research controls only. None of these flags are read by cron or paper.
+BT_PAPER_INPUTS = os.environ.get("BT_PAPER_INPUTS") == "1"
+BT_REQUIRE_TREND = os.environ.get("BT_REQUIRE_TREND") == "1"
+BT_DELAY_TRAIL = os.environ.get("BT_DELAY_TRAIL") == "1"
 
 
 def _at_concurrency_cap(open_trades):
@@ -306,6 +314,7 @@ class Trade:
                  limit_order=False):
         self.bar_idx = bar_idx
         self.entry_date = entry_date
+        self.signal_date = entry_date
         self.side = side  # 'BUY' or 'SELL'
         self.pattern_type = pattern_type
         self.entry_price = entry_price
@@ -319,11 +328,19 @@ class Trade:
         self.tp1_method = tp1_method
         self.entry_mode = entry_mode
         self.limit_order = limit_order
+        self.quoted_entry = None  # before adverse fill; never charge entry slippage twice
+        self.d1_trend = self.h1_trend = None
+        self.entry_controls = None
+        self.planned_loss_usd = None
+        self.market_regime = UNKNOWN
+        self.efficiency_20 = None
+        self.breakout_distance_atr = None
 
         # State: 3 portions of 1/3 each
         self.tp1_hit = False
         self.tp2_hit = False
         self.trail_active = False
+        self.trail_profit_reached = False
         self.trail_stop = None
         self.exit_price = None
         self.exit_date = None
@@ -337,6 +354,19 @@ class Trade:
         self.pnl_tp3 = 0.0
         self.max_favorable = 0.0  # for MFE tracking
         self.max_adverse = 0.0    # for MAE tracking
+
+    def prepare_entry(self, controls):
+        """Apply a veto/size to the chosen candidate only, before placement."""
+        if self.entry_controls is not None:
+            controls = controls.restrict_with(self.entry_controls)
+        plan = controls.plan(self.side, self.quoted_entry, self.stop_price, self.position_size,
+                             mode=self.entry_mode, d1=self.d1_trend, h1=self.h1_trend,
+                             distance=self.breakout_distance_atr)
+        if not plan.blocked:
+            self.position_size = plan.lots
+            self.planned_loss_usd = plan.planned_loss_usd
+            self.entry_controls = controls.metadata()
+        return plan.blocked
 
     @property
     def total_pnl(self):
@@ -356,57 +386,73 @@ class Trade:
         # Blended R:R = actual total PnL / total risk
         return self.total_pnl / total_risk if self.closed else 0.0
 
+    def entry_metrics(self):
+        distances = (self.max_favorable, self.max_adverse) if self.bars_held else None
+        return {
+            'entry_session': entry_session(self.entry_date),
+            'entry_mode': self.entry_mode,
+            'market_regime': self.market_regime,
+            'efficiency_20': self.efficiency_20,
+            'breakout_distance_atr': self.breakout_distance_atr,
+            **excursion_fields(distances, abs(self.entry_price - self.stop_price)),
+        }
+
     def to_dict(self):
         return {
+            'signal_date': str(self.signal_date),
             'entry_date': str(self.entry_date),
             'exit_date': str(self.exit_date) if self.exit_date else '',
             'side': self.side,
             'pattern': self.pattern_type,
             'confidence': self.confidence,
-            'entry': round(self.entry_price, 2),
-            'stop': round(self.stop_price, 2),
-            'tp1': round(self.tp1_price, 2),
-            'tp2': round(self.tp2_price, 2),
+            'entry': self.entry_price,
+            'stop': self.stop_price,
+            'tp1': self.tp1_price,
+            'tp2': self.tp2_price,
             'exit': round(self.exit_price, 2) if self.exit_price else None,
             'exit_reason': self.exit_reason,
             'bars_held': self.bars_held,
             'pnl': round(self.total_pnl, 2),
             'rr': round(self.rr_achieved, 2),
             'position': self.position_size,
+            'quoted_entry': self.quoted_entry,
+            'planned_loss_usd': self.planned_loss_usd,
+            'd1_trend': self.d1_trend,
+            'h1_trend': self.h1_trend,
             'aligned': self.daily_aligned,
             'tp1_method': self.tp1_method,
-            'mfe': round(self.max_favorable, 2),
-            'mae': round(self.max_adverse, 2),
+            **self.entry_metrics(),
         }
 
 
-def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open=None, exit_date=None):
+def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open=None, exit_date=None,
+                          *, tp1_breakeven=True, keep_tp2=None, delay_trail=None):
     """Process one bar for an open trade. Returns True if trade fully closed.
 
     P2 FIX (implemented 2026-08-07): bar_open drives intrabar path inference.
     When both the stop and a TP level fall within one candle, the level closer
     to bar_open is assumed hit first; ties resolve to the stop (conservative).
     bar_open=None keeps the legacy TP-first fallback for backward compatibility.
+    Keyword-only study overrides let independent replays vary one exit at a
+    time without changing process globals or introducing a new live model.
     """
 
     if trade.closed:
         return True
 
+    if keep_tp2 is None:
+        keep_tp2 = not MOMENTUM_HOLD_EXIT or HYBRID_EXIT
+    if delay_trail is None:
+        delay_trail = BT_DELAY_TRAIL
     trade.bars_held += 1
 
+    if BT_PAPER_INPUTS:
+        atr_val = trade.atr  # paper pins ATR at setup time
     is_buy = trade.side == 'BUY'
     entry = trade.entry_price
     stop = trade.stop_price
     tp1 = trade.tp1_price
     tp2 = trade.tp2_price
-
-    # Track MFE / MAE
-    if is_buy:
-        trade.max_favorable = max(trade.max_favorable, bar_high - entry)
-        trade.max_adverse = max(trade.max_adverse, entry - bar_low)
-    else:
-        trade.max_favorable = max(trade.max_favorable, entry - bar_low)
-        trade.max_adverse = max(trade.max_adverse, bar_high - entry)
 
     # ── Intrabar level hits ──
     # 2026-08-07 FIX: bar_open now actually drives path inference. Previously
@@ -443,6 +489,11 @@ def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open
         # ties resolve to the stop (conservative).
         if not tp_dists or abs(effective_stop - bar_open) <= min(tp_dists):
             stop_first = True
+
+    trade.max_favorable, trade.max_adverse = update_excursions(
+        (trade.max_favorable, trade.max_adverse), entry, not is_buy, bar_high, bar_low,
+        bar_open=bar_open, stop_hit=effective_stop if stop_in else None,
+        tp_first=tp1 if tp1_in and not stop_first else None)
 
     if stop_in and stop_first:
         # Stop hit before any TP this bar: exit ALL open portions at stop price
@@ -484,8 +535,11 @@ def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open
         # entry exactly). The existing trail block below then tightens it.
         if MOMENTUM_HOLD_EXIT and not trade.trail_active:
             trade.trail_active = True
-            trade.trail_stop = ((entry + SLIPPAGE_TICKS) if is_buy
-                                else (entry - SLIPPAGE_TICKS))
+            # Removing the BE floor still arms the same immediate ATR trail.
+            # Never loosen the initial stop, even on a TP1 wick and reversal.
+            trade.trail_stop = stop
+            if tp1_breakeven:
+                trade.trail_stop = entry + SLIPPAGE_TICKS if is_buy else entry - SLIPPAGE_TICKS
 
     # ── TP2: exit 1/3 ──
     # If the stop is also inside this candle, do not claim TP2 after a
@@ -493,8 +547,7 @@ def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open
     # 2026-10-03 HIGH3: under momentum-hold the fixed TP2 is retired once TP1
     # arms the BE/trail tail (paper parity); the tail exits via trail/timeout.
     # Hybrid keeps TP2 live on top of the same BE/trail tail.
-    if (tp2_in and not stop_in
-            and not (MOMENTUM_HOLD_EXIT and not HYBRID_EXIT and trade.tp1_hit)):
+    if tp2_in and not stop_in and (keep_tp2 or not trade.tp1_hit):
         trade.tp2_hit = True
         if is_buy:
             fill = tp2 - SLIPPAGE_TICKS
@@ -591,19 +644,19 @@ def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open
         return True
 
     # ── Update trailing stop AFTER all exit checks (takes effect next bar) ──
-    if is_buy:
-        profit = bar_close - entry
-        if profit >= atr_val * TRAIL_PROFIT_ATR:
-            trade.trail_active = True
-        if trade.trail_active:
+    profit = bar_close - entry if is_buy else entry - bar_close
+    if profit >= atr_val * TRAIL_PROFIT_ATR:
+        trade.trail_active = True
+        trade.trail_profit_reached = True
+    # The delayed variant keeps TP1's BE protection. Only tightening beyond
+    # BE waits for a close at the profit threshold; once armed it stays armed.
+    delay = delay_trail and MOMENTUM_HOLD_EXIT and not trade.trail_profit_reached
+    if trade.trail_active and not delay:
+        if is_buy:
             new_trail = bar_close - atr_val * TRAIL_STOP_ATR
             if trade.trail_stop is None or new_trail > trade.trail_stop:
                 trade.trail_stop = new_trail
-    else:
-        profit = entry - bar_close
-        if profit >= atr_val * TRAIL_PROFIT_ATR:
-            trade.trail_active = True
-        if trade.trail_active:
+        else:
             new_trail = bar_close + atr_val * TRAIL_STOP_ATR
             if trade.trail_stop is None or new_trail < trade.trail_stop:
                 trade.trail_stop = new_trail
@@ -710,6 +763,13 @@ def setups_to_trades(setups, current_price, atr, bar_idx, bar_date, daily_trend,
         # analyze_entry_split、walkforward_*、reconcile_boundary、verify_*）。
         if not push_eligible(s):
             continue
+        if not price_contract_ok(s):
+            continue
+        if BT_REQUIRE_TREND:
+            trends = [(tf or {}).get('trend', 'NEUTRAL') for tf in (daily_trend, h1_trend)]
+            want = 'BULLISH' if is_buy else 'BEARISH'
+            if want not in trends or any(t not in (want, 'NEUTRAL') for t in trends):
+                continue
 
         entry_str = s.get('entry_trigger', '')
         already_broken = '已' in entry_str
@@ -728,23 +788,25 @@ def setups_to_trades(setups, current_price, atr, bar_idx, bar_date, daily_trend,
             else:
                 continue
 
-        if s.get('entry_price') is not None:
-            entry_price = float(s['entry_price'])
-        elif already_broken and entry_mode == 'breakout':
-            entry_price = current_price
+        try:
+            prices = SetupPrices.from_setup(s)
+        except ValueError:
+            prices = None
+        if prices is not None:
+            entry_price, stop_price, tp1_price, tp2_price = (
+                prices.entry, prices.stop, prices.tp1, prices.tp2)
         else:
-            entry_price = _parse_dollar(entry_str) or current_price
-
-        # Parse stop loss
-        stop_price = _parse_dollar(s.get('stop_loss', ''))
-        if stop_price is None:
-            continue
-
-        # Parse TP1 and TP2
-        tp1_price = _parse_dollar(s.get('tp1', ''))
-        tp2_price = _parse_dollar(s.get('tp2', ''))
-        if tp1_price is None or tp2_price is None:
-            continue
+            if s.get('entry_price') is not None:
+                entry_price = float(s['entry_price'])
+            elif already_broken and entry_mode == 'breakout':
+                entry_price = current_price
+            else:
+                entry_price = _parse_dollar(entry_str) or current_price
+            stop_price = _parse_dollar(s.get('stop_loss', ''))
+            tp1_price = _parse_dollar(s.get('tp1', ''))
+            tp2_price = _parse_dollar(s.get('tp2', ''))
+            if stop_price is None or tp1_price is None or tp2_price is None:
+                continue
 
         # Extract TP method from tp1 string
         tp1_method = 'unknown'
@@ -775,10 +837,11 @@ def setups_to_trades(setups, current_price, atr, bar_idx, bar_date, daily_trend,
         confidence = s.get('confidence', 'MEDIUM')
 
         # P2 FIX: apply slippage to entry price (worse fill for both BUY/SELL)
+        quoted_entry = entry_price
         if is_buy:
-            entry_price = entry_price + SLIPPAGE_TICKS  # buy at ask (higher)
+            entry_price = (price_units(entry_price) + price_units(SLIPPAGE_TICKS)) / 1000
         else:
-            entry_price = entry_price - SLIPPAGE_TICKS  # sell at bid (lower)
+            entry_price = (price_units(entry_price) - price_units(SLIPPAGE_TICKS)) / 1000
 
         # Validate: for BUY, stop < entry < tp; for SELL, tp < entry < stop
         if is_buy:
@@ -805,6 +868,14 @@ def setups_to_trades(setups, current_price, atr, bar_idx, bar_date, daily_trend,
             entry_mode=s.get('entry_mode', 'breakout'),
             limit_order=is_limit_mode,
         )
+        trade.quoted_entry = quoted_entry
+        trade.d1_trend = (daily_trend or {}).get('trend', 'NEUTRAL')
+        trade.h1_trend = (h1_trend or {}).get('trend', 'NEUTRAL')
+        trade.entry_controls = s.get('entry_controls')
+        trade.planned_loss_usd = s.get('planned_loss_usd')
+        trade.market_regime = s.get('market_regime') or UNKNOWN
+        trade.efficiency_20 = s.get('efficiency_20')
+        trade.breakout_distance_atr = s.get('breakout_distance_atr')
         trades.append(trade)
 
     return trades
@@ -816,7 +887,7 @@ def setups_to_trades(setups, current_price, atr, bar_idx, bar_date, daily_trend,
 
 def process_pending_orders(pending_orders, bar_idx, bar_high, bar_low,
                            open_trades, closed_trades, verbose=False,
-                           last_trade_bar=None, bar_open=None):
+                           last_trade_bar=None, bar_open=None, bar_date=None):
     """Fill/expire pending limit orders against the current bar's range.
 
     2026-09-08 Cursor review fix (a): when a limit order fills, the SAME bar's
@@ -836,18 +907,20 @@ def process_pending_orders(pending_orders, bar_idx, bar_high, bar_low,
     Returns (updated_pending, last_trade_bar)."""
     still_pending = []
     for pend_trade, placed_bar in pending_orders:
+        trigger = (pend_trade.quoted_entry if pend_trade.quoted_entry is not None
+                   else pend_trade.entry_price)
         if pend_trade.side == 'BUY':
-            touched = bar_low <= pend_trade.entry_price
+            touched = bar_low <= trigger
             stop_touched = bar_low <= pend_trade.stop_price
         else:
-            touched = bar_high >= pend_trade.entry_price
+            touched = bar_high >= trigger
             stop_touched = bar_high >= pend_trade.stop_price
 
         if not touched:
             if bar_idx - placed_bar >= LIMIT_ORDER_MAX_BARS:
                 if verbose:
                     print(f"  [EXP]   {pend_trade.side} {pend_trade.pattern_type} "
-                          f"limit entry={pend_trade.entry_price:.0f} unfilled after "
+                          f"limit entry={price_text(trigger)} unfilled after "
                           f"{LIMIT_ORDER_MAX_BARS} bars")
             else:
                 still_pending.append((pend_trade, placed_bar))
@@ -862,7 +935,7 @@ def process_pending_orders(pending_orders, bar_idx, bar_high, bar_low,
             if bar_idx - placed_bar >= LIMIT_ORDER_MAX_BARS:
                 if verbose:
                     print(f"  [EXP]   {pend_trade.side} {pend_trade.pattern_type} "
-                          f"limit entry={pend_trade.entry_price:.0f} unfilled at "
+                          f"limit entry={price_text(trigger)} unfilled at "
                           f"concurrency cap after {LIMIT_ORDER_MAX_BARS} bars")
             else:
                 still_pending.append((pend_trade, placed_bar))
@@ -873,11 +946,19 @@ def process_pending_orders(pending_orders, bar_idx, bar_high, bar_low,
 
         # Filled on this bar. Same-bar stop check: if the stop also traded
         # within this bar's range, stop out immediately (touch-then-break).
+        # Session and forward returns start at fill, not placement. Keep the
+        # original signal_date and regime for analysis of the entry decision.
+        pend_trade.bar_idx = bar_idx
+        if bar_date is not None:
+            pend_trade.entry_date = bar_date
         if stop_touched:
             # P0-style full close: ALL remaining portions exit at the stop.
             # Gap-aware, same as simulate_trade_on_bar / paper _exit_fill.
             # bar_open=None keeps the old stop±slippage fill.
             is_buy = pend_trade.side == 'BUY'
+            pend_trade.max_favorable, pend_trade.max_adverse = update_excursions(
+                (0., 0.), pend_trade.entry_price, not is_buy, bar_high, bar_low,
+                bar_open=bar_open, stop_hit=pend_trade.stop_price, fill_bar=True)
             pend_trade.exit_price = _stop_fill(
                 pend_trade.stop_price, bar_open, is_buy, bar_low, bar_high)
             if is_buy:
@@ -898,7 +979,8 @@ def process_pending_orders(pending_orders, bar_idx, bar_high, bar_low,
                 last_trade_bar = bar_idx
             if verbose:
                 print(f"  [FILL+STOP] {pend_trade.side} {pend_trade.pattern_type} "
-                      f"entry={pend_trade.entry_price:.0f} stop={pend_trade.stop_price:.0f} "
+                      f"entry={price_text(pend_trade.entry_price)} "
+                      f"stop={price_text(pend_trade.stop_price)} "
                       f"same bar — closed at stop")
         else:
             open_trades.append(pend_trade)
@@ -906,7 +988,8 @@ def process_pending_orders(pending_orders, bar_idx, bar_high, bar_low,
                 last_trade_bar = bar_idx
             if verbose:
                 print(f"  [FILL]  {pend_trade.side} {pend_trade.pattern_type} "
-                      f"limit entry={pend_trade.entry_price:.0f} stop={pend_trade.stop_price:.0f} "
+                      f"limit entry={price_text(pend_trade.entry_price)} "
+                      f"stop={price_text(pend_trade.stop_price)} "
                       f"(bar {bar_idx}, placed {placed_bar})")
     return still_pending, last_trade_bar
 
@@ -972,7 +1055,7 @@ def daily_window_at(df_day, df_bars, bar_idx, bar_date):
     return daily_window_for(df_day, bar_date)
 
 
-def run_backtest(df_bars, df_day, verbose=False):
+def run_backtest(df_bars, df_day, verbose=False, *, entry_filter=None, strict=False):
     """
     Walk through df_bars bar-by-bar. At each bar:
       1. Build a rolling window (all bars up to current)
@@ -982,9 +1065,13 @@ def run_backtest(df_bars, df_day, verbose=False):
       5. Update existing open trades
 
     Works with any interval (M30, H1, Daily) — df_bars is the primary timeframe.
+    An optional research filter can veto the highest-priority entry before
+    execution. Replaying the engine preserves cooldown and exposure effects.
+    strict=True surfaces signal-pipeline errors instead of skipping bars.
     Returns list of closed Trade objects.
     """
     total_bars = len(df_bars)
+    controls = EntryControls.from_env()
     closed_trades = []
     open_trades = []
     pending_orders = []  # (trade, placed_bar_idx) — limit orders awaiting fill
@@ -997,9 +1084,13 @@ def run_backtest(df_bars, df_day, verbose=False):
     dm = daily_mode()
     print(f"\n[*] Starting backtest: {total_bars} bars, warmup={WARMUP_BARS}")
     print(f"    Position sizes: via _volume_risk_tier (aligned≈0.02, mild=0.01, severe=0.005)")
+    if controls.metadata():
+        print(f"    New entry controls: {controls.metadata()}")
     print(f"    Contract multiplier: ${CONTRACT_MULTIPLIER}/$1 per 1.0 lot")
     print(f"    Daily window mode: {dm}"
           + (" (current-day full candle = look-ahead)" if dm == 'legacy' else ""))
+    print(f"    Paper inputs={BT_PAPER_INPUTS}, require trend={BT_REQUIRE_TREND}, "
+          f"delay trail={BT_DELAY_TRAIL}")
     print()
 
     for i in range(WARMUP_BARS, total_bars):
@@ -1041,6 +1132,8 @@ def run_backtest(df_bars, df_day, verbose=False):
                            'close': current_price, 'ma20': current_price,
                            'ma50': current_price, 'rsi': 50.0}
         except Exception:
+            if strict:
+                raise
             h1_trend = {'trend': 'NEUTRAL', 'strength': 0,
                        'close': current_price, 'ma20': current_price,
                        'ma50': current_price, 'rsi': 50.0}
@@ -1068,7 +1161,7 @@ def run_backtest(df_bars, df_day, verbose=False):
         pending_orders, last_trade_bar = process_pending_orders(
             pending_orders, i, bar_high, bar_low, open_trades,
             closed_trades, verbose=verbose, last_trade_bar=last_trade_bar,
-            bar_open=bar_open)
+            bar_open=bar_open, bar_date=current_date)
 
         # ── 2. Scan for new setups (if cooldown expired) ──
         # NOTE (2026-09-08 Cursor review): pending limit orders do NOT block the
@@ -1084,7 +1177,11 @@ def run_backtest(df_bars, df_day, verbose=False):
             continue  # at cap: update fills/pending only, no new entries
 
         # Find swing points on rolling window
-        points = find_swings_ordered(window['High'].values, window['Low'].values, lookback=3)
+        if BT_PAPER_INPUTS:
+            points = find_swings_ordered(window['High'].values, window['Low'].values,
+                                         atr=window['ATR'].values, close=window['Close'].values)
+        else:
+            points = find_swings_ordered(window['High'].values, window['Low'].values, lookback=3)
         if len(points) < 6:
             continue
 
@@ -1093,6 +1190,8 @@ def run_backtest(df_bars, df_day, verbose=False):
             patterns = detect_all_patterns(window, points, atr=atr)
             patterns = add_volume_to_patterns(patterns, window, points)
         except Exception:
+            if strict:
+                raise
             continue
 
         if not patterns:
@@ -1104,6 +1203,8 @@ def run_backtest(df_bars, df_day, verbose=False):
                 window, patterns, points, daily_trend, current_price, atr, h1_trend
             )
         except Exception:
+            if strict:
+                raise
             continue
 
         if not setups:
@@ -1136,9 +1237,11 @@ def run_backtest(df_bars, df_day, verbose=False):
                 # Score the BAR being replayed. Without this, session_bonus
                 # follows the machine clock and changes which setup the
                 # `new_trades[0]` pick below opens (2026-10-11 review).
-                bar_time=bar_ts,
+                bar_time=bar_ts, defer_entry_controls=True,
             )
         except Exception:
+            if strict:
+                raise
             continue
 
         # Convert setups to trades
@@ -1149,6 +1252,10 @@ def run_backtest(df_bars, df_day, verbose=False):
         if new_trades:
             # Take only the highest-priority trade (first in sorted setups)
             best = new_trades[0]
+            if best.prepare_entry(controls):
+                continue
+            if entry_filter is not None and not entry_filter(best):
+                continue
             if best.limit_order:
                 # Limit order: waits for a bar to trade at entry level.
                 # Skip if a same-direction limit order is already pending.
@@ -1178,6 +1285,13 @@ def run_backtest(df_bars, df_day, verbose=False):
 # ═══════════════════════════════════════════════════════════
 # STATISTICS
 # ═══════════════════════════════════════════════════════════
+
+def realized_entry_stats(trades):
+    """Entry diagnostics only count realized exits, not end-of-data marks."""
+    return entry_breakdown(
+        {"pattern": t.pattern_type, "direction": t.side, "pnl_r": t.rr_achieved, **t.entry_metrics()}
+        for t in trades if t.closed and t.exit_reason != 'End of data')
+
 
 def compute_stats(trades, starting_capital=10000.0):
     """Compute comprehensive backtest statistics."""
@@ -1316,6 +1430,10 @@ def compute_stats(trades, starting_capital=10000.0):
                              f'live-like cap={BT_MAX_CONCURRENT} TOTAL '
                              f'(live caps same-dir at 3)'),
         'daily_mode': daily_mode(),
+        'paper_inputs': BT_PAPER_INPUTS,
+        'require_trend': BT_REQUIRE_TREND,
+        'delay_trail': BT_DELAY_TRAIL,
+        'entry_controls': getattr(trades[0], 'entry_controls', None),  # legacy stats rows
     }
 
     # Exit reason breakdown
@@ -1431,6 +1549,7 @@ def generate_report(stats, trades, per_pattern=None, days=60):
 **回測期間:** {days} 天 (yfinance GC=F M30)
 **策略:** 形態突破 + 多時間框架趨勢過濾 + 3 級止盈
 **出場模型:** {stats.get('exit_model', 'unknown')}（EXIT_MODEL／MOMENTUM_HOLD_EXIT 同 paper 同名同解析）
+**日線:** {stats.get('daily_mode')}｜**自適應 swing + 鎖 ATR:** {stats.get('paper_inputs')}｜**要求趨勢支持:** {stats.get('require_trend')}｜**延後收緊 trail:** {stats.get('delay_trail')}
 **併發:** {stats.get('concurrency_note', 'single-position baseline (live allows 3 same-dir)')}
 
 ---
@@ -1534,6 +1653,8 @@ def main():
                         help='Backtest period in days. ≤60d→M30, ≤730d→H1, >730d→Daily')
     parser.add_argument('--json', action='store_true', help='Output JSON instead of Markdown')
     parser.add_argument('--by-pattern', action='store_true', help='Include per-pattern breakdown')
+    parser.add_argument('--entry-stats', action='store_true',
+                        help='Print realized R and MFE/MAE by pattern, entry session, direction and regime')
     parser.add_argument('--equity-curve', action='store_true', help='Export equity curve CSV')
     parser.add_argument('--trades-csv', action='store_true', help='Export all trades CSV')
     parser.add_argument('--verbose', '-v', action='store_true', help='Print each trade open/close')
@@ -1560,6 +1681,7 @@ def main():
             'date': datetime.now().strftime('%Y-%m-%d'),
             'backtest_days': args.days,
             'stats': stats,
+            'entry_diagnostics': realized_entry_stats(trades),
             'trades': [t.to_dict() for t in trades],
         }
         if per_pattern:
@@ -1597,6 +1719,9 @@ def main():
         print(f"  Sharpe:     {stats['sharpe_ratio']}")
         print(f"  TP1 hit:    {stats['tp1_hit_rate']}%")
     print(f"{'='*50}")
+    if args.entry_stats:
+        print("\n入場分析（只計實際模擬平倉，剔除期末標價）")
+        print(format_breakdown(realized_entry_stats(trades)))
 
 
 if __name__ == '__main__':

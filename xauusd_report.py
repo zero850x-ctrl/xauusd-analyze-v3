@@ -21,13 +21,20 @@
 """
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+
+from xauusd_accounting import (
+    HKT, is_experimental as _is_experimental, realized_r_on,
+    setup_risk_text, setup_rr_text, trusted_closes,
+)
+from xauusd_diagnostics import REGIME_LABELS
 
 REPORT_DIR = os.path.expanduser("~/.hermes/reports")
-HKT = timezone(timedelta(hours=8))
+WA_PUSH_FILE = os.environ.get("XAUUSD_WA_PUSH_FILE") or "/tmp/wa_push.txt"
 DEDUP_ENTRY_PCT = 0.004  # 0.4% — 同一訊號 entry 微調判重
 # push_history.json 路徑 — env 覆寫（XAUUSD_PUSH_HISTORY）俾測試/驗證 script
 # sandbox 用；unset（cron 正常情況）⇒ 照用 live 路徑，零改動。
@@ -41,7 +48,7 @@ MAX_ENTRY_DRIFT_PCT = 0.10
 
 def load_json(path, required=True):
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError) as e:
         if required:
@@ -85,41 +92,6 @@ def _clean_price(value):
     return s
 
 
-def _closed_hkt_day(ct):
-    """HKT calendar day of a `closed_time`, or None.
-
-    2026-10-10 review: a NAIVE stamp used to go through `astimezone()`, which
-    interprets it in the MACHINE's zone — so the same record landed on a
-    different day depending on where the report ran (and `astimezone` on a naive
-    value is the classic way a UTC stamp silently becomes local). Naive is read
-    as UTC here, matching every writer in the engine.
-    """
-    if not ct:
-        return None
-    try:
-        dt = datetime.fromisoformat(str(ct).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(HKT).strftime("%Y-%m-%d")
-
-
-def _is_experimental(t):
-    """True ONLY for a row that carries a real JSON `push_suppressed is True`.
-
-    2026-10-10 外審 follow-up: the live/experimental split used truthiness
-    (`not t.get("push_suppressed")`), so a serialization slip — the string
-    `"false"` or `"0"` — read as suppressed and silently moved a genuinely
-    PUSHED trade OUT of the headline win-rate / sumR / todayR, i.e. the numbers
-    the operator actually trades on. Only a real bool True counts as
-    experimental; False / None / absent / any non-bool stays in the live-mirror
-    population (which is also the pre-change behaviour for legacy rows that
-    never carried the field).
-    """
-    return t.get("push_suppressed") is True
-
-
 def paper_stats(spot=None):
     """正統 paper：LIVE + CLOSED/W/L/勝率/sumR + 今日 PnL + CLOSED 明細行。
 
@@ -135,9 +107,13 @@ def paper_stats(spot=None):
     """
     d = load_json(os.path.join(REPORT_DIR, "paper_trade_log.json"), required=False)
     history = d.get("history", []) if isinstance(d, dict) else []
-    live = d.get("trades", []) if isinstance(d, dict) else []
-    live = [t for t in live if t.get("status") == "LIVE"]
-    closed_all = [t for t in history if t.get("status") == "CLOSED"]
+    live_all = d.get("trades", []) if isinstance(d, dict) else []
+    live_all = [t for t in live_all if t.get("status") == "LIVE"]
+    live = [t for t in live_all if not _is_experimental(t)]
+    exp_live = [t for t in live_all if _is_experimental(t)]
+    resting = [p for p in ((d.get("pending") or []) if isinstance(d, dict) else [])
+               if p.get("status") == "PENDING"]
+    closed_all = list(trusted_closes(d)) if isinstance(d, dict) else []
     closed = [t for t in closed_all if not _is_experimental(t)]
     experimental = [t for t in closed_all if _is_experimental(t)]
     wins = sum(1 for t in closed if (t.get("pnl_r") or 0) > 0)
@@ -150,59 +126,101 @@ def paper_stats(spot=None):
 
     # 今日 PnL（closed_time 係今日 HKT）
     today = datetime.now(HKT).strftime("%Y-%m-%d")
-    today_r = 0.0
-    for t in closed:
-        if _closed_hkt_day(t.get("closed_time")) == today:
-            today_r += t.get("pnl_r") or 0
-    today_r = round(today_r, 2)
+    today_r = realized_r_on(closed, today)
 
-    # 格式 C 行：✅/❌ [形態] [TP/SL] ±xR
-    lines = []
-    for t in sorted(closed, key=lambda x: x.get("closed_time", "")):
-        result = t.get("result", "")
-        emoji = "✅" if result in ("TP", "Trail") else "❌"
-        label = "TP" if result in ("TP", "Trail") else "SL"
-        pnl = t.get("pnl_r") or 0
-        pat = (t.get("pattern") or "").replace("🚩 ", "").replace("🔺 ", "").replace("🔻 ", "")
-        lines.append(f"{emoji} {pat} {label} {'+' if pnl >= 0 else ''}{round(pnl, 2)}R")
+    # 格式 C 行：✅/❌ [形態] [TP/SL/Timeout] ±xR
+    lines = [_format_c_line(t)
+             for t in sorted(closed, key=lambda x: x.get("closed_time") or x.get("close_time") or "")]
 
     # LIVE 明細行：🔴/🟢 [形態] [方向] @ entry (SL/TP1) float
-    live_lines = []
     stale_live = []
-    for t in live:
-        pat = (t.get("pattern") or "").replace("🚩 ", "").replace("🔺 ", "").replace("🔻 ", "")
-        emoji = "🟢" if "BUY" in str(t.get("direction", "")).upper() else "🔴"
-        drift = None
-        if spot is not None:
-            try:
-                entry_v = float(str(t.get("entry")).replace("$", "").replace(",", ""))
-                spot_v = float(spot)
-                if spot_v > 0:
-                    drift = abs(entry_v - spot_v) / spot_v
-            except (TypeError, ValueError):
-                drift = None
-        if drift is not None and drift > MAX_ENTRY_DRIFT_PCT:
-            stale_live.append({"id": t.get("id"), "entry": t.get("entry"), "drift_pct": round(drift * 100, 1)})
-            live_lines.append(
-                f"{emoji} {pat} {t.get('direction')} @ {t.get('entry')} — "
-                f"⚠️ STALE 離現價 {drift * 100:.0f}%（疑似壞數據，唔計浮盈）"
-            )
-            continue
-        fp = t.get("floating_pnl")
-        fp_txt = f" float {'+' if fp is not None and fp >= 0 else ''}{fp:.2f}" if fp is not None else ""
-        live_lines.append(
-            f"{emoji} {pat} {t.get('direction')} @ {t.get('entry')} "
-            f"(SL {t.get('stop_loss')} / TP1 {t.get('tp1')}){fp_txt}"
-        )
+    live_lines = [_live_line(t, spot, stale_live) for t in live]
+    exp_live_lines = [_live_line(t, spot, stale_live) for t in exp_live]
+    resting_lines = [
+        f"{'🧪 ' if _is_experimental(p) else ''}📌 掛單 {_short_pattern(p)} {p.get('direction')} limit @ {p.get('entry')} "
+        f"(SL {p.get('stop_loss')} / TP1 {p.get('tp1')}) — "
+        f"等咗 {p.get('bars_waited', 0)} 支 bar"
+        for p in resting
+    ]
 
     open_live = len(live)
     return {
         "n": n, "wins": wins, "losses": losses, "win_pct": win_pct,
         "sum_r": sum_r, "today_r": today_r, "lines": lines,
+        "unverified": sum(t.get("verified") is False for t in history),
         "open_live": open_live, "live_lines": live_lines, "stale_live": stale_live,
         # 2026-10-10 review: the experimental book, kept OUT of the headline.
         "exp_n": exp_n, "exp_sum_r": exp_sum_r,
+        "exp_live": len(exp_live), "exp_live_lines": exp_live_lines,
+        "resting": len(resting), "resting_lines": resting_lines,
     }
+
+
+def _short_pattern(t):
+    return (t.get("pattern") or "").replace("🚩 ", "").replace("🔺 ", "").replace("🔻 ", "")
+
+
+def _format_c_line(t):
+    """格式 C 一行。Emoji 跟實際入帳嘅 R（Timeout／trail 都可以係正或負），
+    label 跟出場方式 —— 唔可以將所有非 TP 嘅結果都寫成 SL。"""
+    pnl = t.get("pnl_r") or 0
+    result = str(t.get("result") or "")
+    emoji = "✅" if pnl > 0 else "❌" if pnl < 0 else "➖"
+    if result in ("TP", "Trail"):
+        label = "TP"
+    elif result.startswith("Timeout"):
+        label = "Timeout"
+    else:
+        label = result or "?"
+    return f"{emoji} {_short_pattern(t)} {label} {'+' if pnl >= 0 else ''}{round(pnl, 2)}R"
+
+
+def _live_line(t, spot, stale_live):
+    """One LIVE row; a row whose entry is far from spot is flagged, not floated."""
+    pat = _short_pattern(t)
+    emoji = "🟢" if "BUY" in str(t.get("direction", "")).upper() else "🔴"
+    drift = None
+    if spot is not None:
+        try:
+            entry_v = float(str(t.get("entry")).replace("$", "").replace(",", ""))
+            spot_v = float(spot)
+            if spot_v > 0:
+                drift = abs(entry_v - spot_v) / spot_v
+        except (TypeError, ValueError):
+            drift = None
+    if drift is not None and drift > MAX_ENTRY_DRIFT_PCT:
+        stale_live.append({"id": t.get("id"), "entry": t.get("entry"), "drift_pct": round(drift * 100, 1)})
+        return (f"{emoji} {pat} {t.get('direction')} @ {t.get('entry')} — "
+                f"⚠️ STALE 離現價 {drift * 100:.0f}%（疑似壞數據，唔計浮盈）")
+    fp = t.get("floating_pnl")
+    fp_txt = f" float {'+' if fp is not None and fp >= 0 else ''}{fp:.2f}" if fp is not None else ""
+    return (f"{emoji} {pat} {t.get('direction')} @ {t.get('entry')} "
+            f"(SL {t.get('stop_loss')} / TP1 {t.get('tp1')}){fp_txt}")
+
+
+def _fixed_lot_comparison(trades, *, fixed_only=False):
+    """Reprice the same S3 fills at 0.01 lot, scaling the recorded net and cost together."""
+    booked, fixed = [], []
+    unknown_source = 0
+    for t in trades:
+        if not isinstance(t, dict) or t.get("verified") is False:
+            continue
+        sources = (t.get("entry_data_source"), t.get("close_data_source"))
+        if any(source not in (None, "tv") for source in sources):
+            continue
+        try:
+            lot, pnl, cost = (float(t[k]) for k in ("lot", "pnl_usd", "cost_usd"))
+        except (KeyError, TypeError, ValueError):
+            continue  # pre-cost rows are not comparable
+        if not all(map(math.isfinite, (lot, pnl, cost))) or lot <= 0 or cost < 0:
+            continue
+        if fixed_only and (t.get("sizing") != "fixed" or lot != 0.01 or None in sources):
+            continue  # a first-level progression trade is NOT a fixed-policy trade
+        booked.append(pnl)
+        fixed.append(pnl * 0.01 / lot)
+        unknown_source += None in sources
+    return {"n": len(booked), "booked_usd": round(math.fsum(booked), 2),
+            "fixed_usd": round(math.fsum(fixed), 2), "unknown_source": unknown_source}
 
 
 def martingale_stats():
@@ -213,10 +231,14 @@ def martingale_stats():
     n_l = d.get("n_losses", 0)
     n = n_w + n_l
     win_pct = round(100 * n_w / n, 1) if n else 0.0
+    trades = d.get("trades") or []
     return {
         "n": n, "wins": n_w, "losses": n_l, "win_pct": win_pct,
         "equity": d.get("equity_usd"), "level": d.get("level"),
         "streak": d.get("longest_loss_streak"),
+        "open_lot": (d.get("open") or {}).get("lot"),
+        "comparison": _fixed_lot_comparison(trades),
+        "fixed_actual": _fixed_lot_comparison(trades, fixed_only=True),
     }
 
 
@@ -404,8 +426,8 @@ def build_format_a(data, candidates):
         # 準確，所以直接照印。
         if s.get("tp3"):
             lines.append(f"**{s.get('tp3')}**")
-        lines.append(f"R:R {s.get('rr_tp1')} | 入場方式: {s.get('entry_mode')}")
-        lines.append(f"⚠️ 最大風險: ${s.get('risk_amount')} per trade")
+        lines.append(f"R:R {setup_rr_text(s)} | 入場方式: {s.get('entry_mode')}")
+        lines.append(f"⚠️ 預計止損風險: {setup_risk_text(s)}")
         lines.append("")
     lines.append("👉 請手動確認後再入場")
     return "\n".join(lines)
@@ -437,24 +459,46 @@ def build_status(data, gc_note=None, dedup_note=None):
     # Exit model comes from the report JSON, not this process's environment.
     lines.append(f"出場模型: {exit_model_label(data)}"
                  "（以報告 JSON 為準）")
+    setups = [s for s in (data.get("setups") or []) if isinstance(s, dict)]
+    limits = setups[0].get("entry_controls") if setups else None
+    blocked = sum(bool(s.get("entry_block_reason")) for s in setups)
+    if isinstance(limits, dict):
+        budget = limits.get("risk_usd")
+        sizing = f" | 每筆預算 US${budget}（跳空可超額）" if budget is not None else ""
+        lines.append(f"主策略入場: {limits.get('policy')}{sizing} | 擋 {blocked} 個 setup")
+    elif blocked:
+        lines.append("⛔ 新倉設定無效，請檢查分析報告")
+    regime = data.get("market_regime")
+    if regime in REGIME_LABELS:
+        lines.append(f"M30 市況: {REGIME_LABELS[regime]}")
     if m5m15:
         lines.append(m5m15)
     # 正統 paper
     pt = (f"📋 正統: {paper['n']}筆已平倉 ({paper['wins']}W/{paper['losses']}L, "
           f"勝率{paper['win_pct']}%) | total: {paper['sum_r']}R"
           f"{' | Today: ' + str(paper['today_r']) + 'R' if paper['today_r'] else ''}")
+    if paper["n"]:
+        pt += f" | 每筆 {paper['sum_r']/paper['n']:+.3f}R"
     if paper["open_live"]:
         pt += f" | {paper['open_live']} LIVE"
     lines.append(pt)
-    # 2026-10-10 review: 上面嘅數只計 live-mirror（`push_suppressed` 假）。
-    # 實驗倉（限價模式：live 永遠唔會推，但照 seed 收真 fill）另外一行列明，
-    # 唔混入 headline —— 否則「would-be-live 表現」係被污染嘅數。
-    if paper.get("exp_n"):
-        lines.append(f"🧪 實驗倉（live 唔會推）: {paper['exp_n']}筆已平倉 | "
-                     f"total: {paper['exp_sum_r']}R — 研究用途，唔計入上面勝率")
     # LIVE 明細行（每倉一行）—— 2026-09-10 用戶要求：淨睇數字唔知個倉係咩
     for ll in paper["live_lines"]:
         lines.append(f"  {ll}")
+    # 2026-10-10 review: 上面嘅數只計 live-mirror（`push_suppressed` 假）。
+    # 實驗倉（限價模式：live 永遠唔會推，但照 seed 收真 fill）另外一行列明，
+    # 唔混入 headline —— 否則「would-be-live 表現」係被污染嘅數。持倉同掛單
+    # 一樣：唔計入上面 `N LIVE`。
+    if paper.get("exp_n") or paper.get("exp_live"):
+        extra = f" | {paper['exp_live']} LIVE" if paper.get("exp_live") else ""
+        lines.append(f"🧪 實驗倉（live 唔會推）: {paper['exp_n']}筆已平倉 | "
+                     f"total: {paper['exp_sum_r']}R{extra} — 研究用途，唔計入上面勝率")
+        for ll in paper.get("exp_live_lines", []):
+            lines.append(f"  🧪 {ll}")
+    for ll in paper.get("resting_lines", []):
+        lines.append(f"  {ll}")
+    if paper.get("unverified"):
+        lines.append(f"⚠️ {paper['unverified']} 筆 UNVERIFIED，唔計入績效")
     # 壞數據警示（2026-09-14）：LIVE 倉 entry 離現價 >10% ⇒ 唔可以靜靜咁當正常倉
     if paper["stale_live"]:
         ids = ", ".join(str(s.get("id")) for s in paper["stale_live"])
@@ -462,11 +506,21 @@ def build_status(data, gc_note=None, dedup_note=None):
                      f"> {MAX_ENTRY_DRIFT_PCT * 100:.0f}%（{ids}）— 疑似壞數據，請查 paper_trade_log.json")
     # 馬丁
     if mart:
-        lines.append(f"📋 馬丁: {mart['n']}筆已平倉 ({mart['wins']}W/{mart['losses']}L, "
+        live_lot = f" | 持倉 {mart['open_lot']} lot" if mart.get("open_lot") else ""
+        lines.append(f"📋 S3 累計: {mart['n']}筆已平倉 ({mart['wins']}W/{mart['losses']}L, "
                      f"勝率{mart['win_pct']}%) | equity ${mart['equity']:.2f} | "
-                     f"level {mart['level']} | 最長連蝕 {mart['streak']}")
+                     f"最長連蝕 {mart['streak']}{live_lot}")
+        actual = mart.get("fixed_actual") or {}
+        if actual.get("n"):
+            lines.append(f"  固定 0.01 lot 紙倉: {actual['n']} 筆 | 淨額 ${actual['booked_usd']:+.2f}"
+                         f" | 每筆 ${actual['booked_usd']/actual['n']:+.2f}")
+        comp = mart.get("comparison")
+        if comp and comp["n"] > actual.get("n", 0):
+            note = f"（{comp['unknown_source']} 筆來源未記錄）" if comp["unknown_source"] else ""
+            lines.append(f"🧪 S3 同樣 {comp['n']} 筆扣成本後：原手數 ${comp['booked_usd']:+.2f}"
+                         f" | 固定 0.01 lot 推算 ${comp['fixed_usd']:+.2f}{note}")
     else:
-        lines.append("📋 馬丁: 未有記錄")
+        lines.append("📋 S3: 未有記錄")
     if gc_note:
         lines.append(gc_note)
     if dedup_note:
@@ -525,10 +579,10 @@ def main():
         # 寫 /tmp/wa_push.txt — wa_conditional_push.sh 會 check push_candidates 先 send
         body = "\n".join(out)
         try:
-            with open("/tmp/wa_push.txt", "w") as f:
+            with open(WA_PUSH_FILE, "w", encoding="utf-8") as f:
                 f.write(body)
         except OSError as e:
-            print(f"⚠️ /tmp/wa_push.txt 寫入失敗: {e}")
+            print(f"⚠️ {WA_PUSH_FILE} 寫入失敗: {e}")
         # 格式 A → 自動 call 硬閘（code 層推送，唔經 LLM 判斷）
         #
         # 2026-10-19 fix: 去重記錄由「發送前」搬到「發送成功後」。

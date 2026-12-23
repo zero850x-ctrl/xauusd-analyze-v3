@@ -1,31 +1,34 @@
 # XAUUSD Technical Analysis + Paper Trading Monitor
 
-XAUUSD / 黃金技術分析 + 紙交易監控系統。由 Hermes Agent cron job 驅動，每 5 分鐘分析一次，偵測高質量形態 setup（Bull Flag、Double Bottom、Ascending Triangle 等），推送訊號至 Telegram / WhatsApp，並以紙交易模擬執行、追蹤績效。
+XAUUSD / 黃金技術分析 + 紙交易監控系統。由 Hermes cron job 驅動，偵測形態 setup（Bull Flag、Double Bottom、Ascending Triangle 等），推送訊號至 Telegram / WhatsApp，並以紙交易模擬執行、追蹤績效。
 
 ## Cron Job 詳情
 
 | 項目 | 值 |
 |------|-----|
 | Job ID | `904a8f1758b6` |
-| Schedule | `*/15 7-23 * * 1-5`（週一至五 07:00–23:00 HKT，每 15 分鐘）|
-| Model | `mimo-v2.5` @ `opencode-go` |
+| Schedule | 以實際 job 設定為準；報價有效期同執行間隔係兩回事 |
+| 執行方式 | no-agent script |
 | Workdir | `~/.hermes/skills/trading/xauusd-technical-analysis` |
 | 報告輸出 | `~/.hermes/cron/output/904a8f1758b6/`（Telegram）|
 | 分析 JSON | `~/.hermes/reports/xauusd_v3_YYYY-MM-DD.json` |
 | 紙交易 Log | `~/.hermes/reports/paper_trade_log.json` |
+| S3 獨立帳簿 | `~/.hermes/reports/paper_martingale.json` |
+
+部署時要將 `xauusd_accounting.py`、`xauusd_diagnostics.py` 同 `analyze_v3.py`、`paper_trade.py`、`xauusd_report.py`、`backtest.py` 放喺同一目錄。前兩個模組分別提供帳務／手數計算同入場診斷。`walkforward_entry.py`、`replay_controls.py`、`xauusd_entry.py` 同 `replay_entries.py` 只供離線研究，cron 唔需要執行。
 
 ### 每輪執行流程
 
-1. **分析**：`analyze_v3.py --json` 生成 setup（形態辨識、趨勢、K線確認、R:R 評級）
-2. **新鮮度檢查**：報告檔案超過 5 分鐘 → 停止並回報
+1. **分析**：`analyze_v3.py --json` 生成 setup、模型、報告時間同報價來源。`--json --output name.json` 同時保留 `name.md`，唔會互相覆蓋。
+2. **新鮮度檢查**：外層推送流程嘅檔案檢查同 paper 嘅報價檢查分開；新寫入嘅檔案仍可能係舊行情。
 3. **讀取 setup**：提取 `setups[]`，只保留**推送閘**通過者 —— `analyze_v3.push_eligible()` = `cron_push_eligible == true` **且** `push_suppressed != true`。報告已預濾成 JSON `push_candidates[]`，cron 只讀呢個 list（唔好自己重新推導）
 4. **數據源完整性檢查**（2026-08-24 新增）：
    - `TradingView (OANDA:XAUUSD)`：正常，可推送
-   - `Yahoo Finance PAXG-USD (現貨錨定)`：可信，可推送（如實標註）
+   - `Yahoo Finance PAXG-USD (現貨錨定)`：報告可推送（如實標註），唔可以當 OANDA 成交價
    - `Yahoo Finance GC=F (紐約期貨)`：**禁止推送**（premium $15-65 會造假訊號）
 5. **訊號去重**（2026-08-24 新增）：同一 pattern + 方向、entry 變化 < 0.4% → 視為同一訊號重算，唔再推送
 6. **推送**：格式 A（高質量訊號）→ WhatsApp；其他一律靜默
-7. **紙交易**：`paper_trade.py` seed LIVE trade、檢查 TP/SL/trail close
+7. **紙交易**：`paper_trade.py` 先用獨立 M30 資料檢查掛單同持倉，再按報告開新倉及處理 S3。報告過期唔會阻止檢查已有紙倉。
 
 ### 數據源 Fallback 鏈（2026-08-24 起）
 
@@ -34,11 +37,13 @@ TradingView OANDA spot  →  PAXG-USD (yfinance, 現貨錨定, 差 ~$7)  →  GC
 ```
 
 2026-08-24 20:09 事故：TV 連線失敗 → GC=F fallback → 假 Bull Flag $4717
-（真實 spot $4655，GC=F premium $52）。加入 PAXG-USD 後，fallback 價同現貨差
-< $10，唔會再移位出假訊號。
+（真實 spot $4655，GC=F premium $52）。PAXG-USD 亦有基差，唔可以用一個市場入、另一個市場出嚟計 PnL。
 
 ## Paper Trade Guards
 
+- **來源及時鐘**：新紙倉、掛單報價成交、S3／影子倉開平只接受 TradingView OANDA:XAUUSD 嘅正數現價（以 `intraday_source` 為先）。`generated_at` 必須可讀、唔可以超前多過 1 分鐘，最多 `XAUUSD_MAX_REPORT_AGE_MIN` 分鐘前（預設 10）。新報告另驗 `price_bar_time`：提供現價嘅 M30 開始時間最多 30 + 10 分鐘前；舊報告缺欄只驗報告時間。S3 開倉另驗 M15 來源同新報告嘅 `bar_time_utc`，只用最近已收市一支。重跑同一報告唔會縮短 10 分鐘持倉期。已開倉嘅 staged exit 同掛單嘅 M30 成交另有 `tv` 來源及 ±90 分鐘時鐘檢查。
+- **模型同手數**：新紙倉、掛單及 `paper_trade.py --backtest` 以報告 JSON `exit_model` 為準，缺欄先用 process 預設；未知模型拒開。成交及重播沿用原模型。`risk_amount` 係每盎司價差，`risk_usd = abs(entry_price − stop_loss) × recommended_volume × 100`。例如 0.02 lot、價差 $10，預計止損風險 US$20，未計滑點、跳空同成本，唔係保證上限。
+- **每日止蝕**：正統同實驗倉分開計。只計可信已平倉，按 `closed_time` 入帳日（HKT，唔係開倉日）加總，同一 ID 只計一次。舊記錄兼容 `close_time`，冇兩者先用 `seeded_date`。每本帳 `Today ≤ −3R` 就暫停該帳新倉／掛單成交，唔會強平現有倉，亦唔係 S3 嘅美元止蝕。格式 C 嘅 ✅／❌／➖ 跟實際入帳 R 正負。
 - **Post-spike chase gate**（2026-09-04，mentor 9/1-9/4 sample）：最近 4 條已收市 M30 bar 累計變動 > 3×ATR（`SPIKE_WINDOW_BARS=4` / `SPIKE_ATR_MULT=3.0`，09-08 由 2.0 收緊 — 2.0 會誤擋正常趨勢延續；JSON `post_spike` 輸出命中率供調參）時，追同一方向嘅 setup `post_spike_blocked=true` 唔推送（V 型反彈陷阱 — 9/4 金價急插 4470→4375 後 2 小時內追沽 6 筆全滅 −$2,200+）。反方向（搏反彈）唔 block — 由 counter-trend severity gate 處理。
 - **Momentum-hold exit**（2026-09-01，mentor 129-trade sample，merge 2026-09-04）：`MOMENTUM_HOLD_EXIT=1`（default）— TP1 成交後剩餘 2/3 倉位推去 breakeven + 1.5 ATR trail，固定 TP2 退休（贏家可以跑；當時 PAXG 研究 +5.19R vs 固定TP2 +2.41R，呢對數字係研究樣本，唔係而家 `backtest.py` 預設重跑嘅結果）。`MOMENTUM_HOLD_EXIT=0` 還原舊 fixed-TP2 行為。
 - **回測出場跟 paper 同一個開關**（2026-10）：`backtest.py` 讀 `MOMENTUM_HOLD_EXIT`，預設 `1`。`=0` 兩邊一齊還原 fixed-TP2、冇 breakeven。2026-10 之前嘅回測（包括 `verify_tp_retest.py` 舊說明，同下面推送閘 PF 1.14／1.20）係 fixed-TP2 引擎出嘅，唔好拎去同而家預設 momentum-hold 嘅重跑直接比。`verify_tp_retest` 唔會自己鎖 `=0`；要重現舊數就要明確設 `MOMENTUM_HOLD_EXIT=0`，結果 JSON 嘅 `_meta.exit_model` 記低實際跑咗邊個。報告 JSON 由 `analyze_v3` 寫 `exit_model`；`xauusd_report.build_status` 只讀呢個欄，唔讀本進程環境變數（缺欄 →「未確認」）。
@@ -47,20 +52,85 @@ TradingView OANDA spot  →  PAXG-USD (yfinance, 現貨錨定, 差 ~$7)  →  GC
 - **出場計劃顯示一致性**（2026-09-28）：momentum-hold 之下 TP1 一觸 TP2 即退休（`paper_trade.py` 條件 `not (momentum_hold and tp1_hit)` 短路），但報告仍然三處寫住「TP2 ... 止賺 1/3」（`tp2` 欄、`exit_plan` 自相矛盾、Telegram `**TP2: $x (1/3)**`）—— 用戶據此以為仲有第二級止賺，睇錯風險。修法係抽單一入口 `exit_fields()`（`analyze_v3.py`）產生 `tp2`/`tp3`/`exit_plan` 三個欄，令佢哋**唔可能互相矛盾**；producer 另出機器可讀 `tp2_active` 俾報告層（`xauusd_report.py` 唔自己讀環境變數，避免第四份實作）。報告層係**三態**：`True`→`(1/3)`、`False`→`⚠️ 停用`、缺欄位→「狀態未確認」—— 二態唔夠：印「(1/3)」重演事故，印「停用」係鏡像版假主張（legacy 之下 TP2 真係會 fire）。⚠️ 「停用」係**有界**嘅：實測 gap 開盤跳過 TP1 都會先 register TP1（同一支 bar TP1 先檢查，而 TP1 喺 entry 同 TP2 之間）⇒ TP2 照樣唔 fire；但退化 setup（`tp1 <= 0`）之下 momentum-hold 唔短路，TP2 **真係會 fire**。所以準確講法係「TP1 後唔會 fire」而唔係「永久唔 fire」（test D1b/D1c 釘住兩邊界）。原本 momentum-hold 嘅 trail 距離喺 `paper_trade.py` 係硬編碼 `1.5`；而家顯示同行為都讀 `TRAIL_STOP_ATR`（預設仍然 1.5）。legacy `exit_plan` 唔再講「SL→BE」（嗰步只存在於 momentum-hold），trail 倍數亦唔再寫死 1.5。Markdown 信號表嘅 TP2／TP3 份額跟 `tp2_active`（停用 → 尾倉餘下 2/3；缺欄位 → 未確認），法則表同日誌範本跟 `MOMENTUM_HOLD_EXIT`，唔再無條件印「(1/3)」。`--trail-stop` 會一齊更新 `TRAIL_STOP_ATR` 同 `MOM_HOLD_TRAIL_ATR`。另抽出 `paper_trade._setup_price()` 消滅 4 處重複嘅 inline 抽價表達式（顯示格式一改就會靜靜爆）。測試 `test_exit_plan_display.py`（78 斷言；行為驗證用真 sim、解析驗證用真 helper 對真 setup 逐值比對，唔靠複製品）。
 - **出場參數唔再係 dead config**（2026-09-28，同上一條同一類病）：`TRAIL_STOP_ATR`（trail 距離）同 `TRAIL_PROFIT_ATR`（legacy arm 門檻）兩個環境變數**以前完全冇效** —— `paper_trade.py` 喺 momentum-hold 路徑寫死 `1.5`，arm 門檻寫死 `2.0`。改成讀模組常數；`analyze_v3.MOM_HOLD_TRAIL_ATR = TRAIL_STOP_ATR`（顯示直接引用行為來源，唔可以再各自寫死一個數而無人發覺）。⚠️ 單獨一句 `MOM_HOLD_TRAIL_ATR == TRAIL_STOP_ATR` 係**假守衛**（default 之下兩邊都係 1.5，寫死數字一樣 pass）—— 另加 source 守衛釘住「係引用，唔係寫死」。`_env_float()` 提升成兩個模組共用契約並加 `allow_zero`：`nan`/`inf`/負值**唔可以**靜默接受（`nan` 令所有比較變 False ⇒ 止損永遠唔觸發；`inf` 令規則永遠觸發；`0×ATR` trail = 即時止損，唔係「停用」），無效值一律 warn + 用預設 —— `analyze_v3` 係 cron signal producer，一個 typo 令 import crash 就等於**完全冇信號**。兩模組嘅 `_env_float` 用**逐個壞值真 call 對比**（行為守衛，唔係對比源碼字面，改寫法繞唔過）。
 - **`rr_tp2` 唔可以係「永遠唔會實現嘅回報風險比」**（2026-09-28）：momentum-hold 之下 TP2 唔會 fire，但 5 個 setup 生產點照出 `rr_tp2`，markdown 表亦無條件印 `R:R TP2 = x:1`。修法同 `tp2` 一致：生產點加 `rr_tp2_active`（真值同 `tp2_active` 一樣由 `tp2_is_active()` 出），markdown 改用可測 helper `rr_tp2_cell()` **三態**（生效／停用／未確認）。`rr_tp2` **唔入推送閘**（`_quality_from_rr` 收但唔用）—— 呢個係純顯示修正，冇改推送或下單行為。
-- **Anti-martingale**（方案 C，2026-09-03）：同一 UTC 日內 **3+ 連續虧損**（`ANTI_MART_LOSS_LIMIT=3`；09-04 曾放寬至 5，09-08 review 發現 5 係 dead config — `MAX_DAILY_LOSS_R=3` 永遠先觸發 — 故收回 3）先觸發，之後所有 volume > 0.01 嘅 setup 拒絶（0.01 lot 照入）；贏一注或過 UTC 午夜自動解除。跨日虧損唔算連續（原版數晒成個 history 會死鎖）
-- **Traded-range 驗證**：GC=F close 超出實際 OHLC traded range → 標記 `UNVERIFIED`，唔計入績效
-- **Series-basis 驗證**：GC=F 最新 close vs spot 超過 `GC_F_BASIS_FAIL_USD=40` → `UNVERIFIED`，保持 LIVE
+- **Anti-martingale**：同一 HKT 日內 3 次連續虧損（`ANTI_MART_LOSS_LIMIT=3`）後拒絕 volume > 0.01 嘅 setup；較小手數仍要過每日止蝕等檢查。
+- **成交驗證**：非現貨或無法核實嘅 M30 行情唔會平倉或更新 trail，保留 LIVE 等下次現貨資料。`verified=false` 嘅歷史記錄唔計入績效。
 - **Anti-stacking**：相反方向禁止；同方向最多 `SAME_DIR_MAX_CONCURRENT=3`（2026-09-04 放寬至 3）。**金字塔規則**（2026-09-08）：第 3 注起要求至少一張同方向 LIVE 浮盈 ≥ `PYRAMID_MIN_R=1.0`R（`PYRAMID_FREE_TRANCHES=2`）— 只可加注贏家，唔可溝貨
-- **S3 馬丁 paper sim**（2026-09-08 修正）：入場價改用 cron tick 現價（唔係信號 bar close — 該 close 早於分析最多 10 分鐘，係 look-ahead）；每 oz 扣 `MART_COST_PER_OZ=0.30` 點差成本；第 3 級輸完重設回級 1（`MART_RESET_AFTER_MAX=True`，之前會無限停留 0.04）
+- **S3 紙倉**：新倉預設固定 **0.01 lot**，連蝕唔加碼。舊倉按原手數結算，唔會重寫舊單或清零累計盈虧。只有明確設 `MART_FIXED_LOT=0` 先重啟三級實驗（0.01 → 0.02 → 0.04，最高級再輸就重設）。用 cron tick 現價入場，唔倒填信號 bar close；每 oz 扣 `MART_COST_PER_OZ=0.30`。固定手數只限制加碼風險，唔保證轉盈。
+- **S3 手數對照**：STATUS 分開顯示累計、明確記為固定手數並有現貨來源同成本記錄嘅紙倉、以及同樣成交折算至 0.01 lot 嘅推算。推算排除明確異源、未驗證及缺成本記錄，另標示來源未知筆數。新 S3／影子倉嘅 `quote_path` 只量度開倉後逐個有效報價（包括平倉）觀察到嘅最大毛浮盈／毛浮虧（美元），唔係 K 線內極值；S3 冇初始止損，唔混入主策略 R。
 - **Momentum-hold 續算**（2026-09-08）：`check_outcomes` 每次 cron 持久化 `sim_state`（tp1_hit / trail_stop / r_tp1 …）；若 M30 bar window 唔夠追溯到 seed bar，由持久化狀態續算，唔會忘記 TP1/BE 而喺 −1R 平倉
 - **SL floor**：`SL_MIN_ATR_MULT=0.8`（2026-08-22 由 0.5 提高，減少 noise stop-out）
 - **Seed dedup**（2026-08-24 / PR #28）：同 pattern+direction+entry_mode 已 LIVE（任何日）或今日 CLOSED → skip；trade ID 用 trades+history max suffix +1
 - **推送閘 vs 紀律閘（2026-09-24，唔可以互換）**：兩個唔同問題，各自一個入口 ——
   - `analyze_v3.push_eligible(setup)` = **推送閘**：「會被推去 WhatsApp／Hermes 嗎」。報告層（`push_candidates[]`）、cron、**回測**一律讀呢個。
   - `analyze_v3.cron_push_eligible(setup)` = **紀律閘**：「可執行嗎」。`paper_trade.py` seed 讀呢個。
-  兩者刻意唔一致：四個限價模式（`boundary`/`pullback`/`fib`/`fib0786`）經 2026-09-08 walk-forward 裁決**唔推送**（真 fill 後 0-15% 勝率、近乎零成交；**09-08 之前係有推**，真 fill 樣本正係嗰時累積），但**照樣 seed** 去累積三個月真 fill 樣本。唔好「順手對齊」—— 對齊 seeding 就等於放棄嗰批樣本。
+  兩者刻意唔一致：四個限價模式（`boundary`/`pullback`/`fib`/`fib0786`）預設**唔推送**，只收集紙倉成交。舊版 `pullback`／`fib` 曾受狀態文字或不足 1R 嘅 TP1 阻擋，舊樣本成交少唔代表市場從未觸價。
   事故：`backtest.py` 原本只讀 `cron_push_eligible`，漏咗 `push_suppressed` ⇒ 回測 trade 咗現行策略唔推嘅限價單。同一 6 個月實測：**97 單／勝率 45.4%／PF 1.14（舊）vs 82 單／53.7%／PF 1.20（修好後）** —— 15 單（15%）係推唔到嘅。呢對 PF 係當時 fixed-TP2 回測引擎出嘅，只說明推送閘，唔係而家 momentum-hold 預設嘅績效。⚠️ n=15 本身喺**噪音範圍**，呢個修嘅價值係 **fidelity**（回測要 mirror live 實際會推嘅嘢），**唔係 alpha 證據**，唔好引用嚟講「回測變好」。缺口會傳染全部經 `run_backtest` 嘅 harness（`yearly_breakdown`、`analyze_entry_split`、`walkforward_*`、`reconcile_boundary`、`verify_*`）。回歸保護 = `test_backtest_push_gate_parity.py`（fixture `testdata/push_gate/`，唔靠 `~/.hermes/reports`）。回測 mirror **現行**推送政策，唔係 09-08 之前嘅日曆。研究限價模式要設 `LIMIT_MODE_PUSH=1`（`walkforward_mode_analysis`、`reconcile_boundary`、`walkforward_trace`、`analyze_entry_split`）。`trades_5y.json` / `entry_split.json` / `yearly_breakdown.json` 係閘之前嘅 dump（見 `research_artifacts_provenance.json`），唔好當現行 live-mirror。
-- **Ledger provenance（2026-09-24，未完成 — follow-up）**：`push_suppressed` 已經寫入 paper trade 記錄，但**統計仍然混軌**。因為 seeding 刻意唔受 suppression 影響，ledger 同時裝住「live 會推」同「live 唔會推（實驗）」兩個 population；任何人將 paper 績效讀做 would-be-live 表現，數字都係污染嘅（同上面 backtest 事故係同一種病，只係搬咗去 ledger）。**待做**：所有 ledger 統計雙軌 —— per-mode 裁決讀 `experimental`（`push_suppressed=True`），aggregate 績效讀 `live_mirror`。
+- **分帳**：`push_suppressed=true` 係實驗倉；其他（包括缺欄舊單）歸入正統。勝率、每日止蝕、冷卻、疊倉及連蝕分開計；訊號去重同交易 ID 仍共用。正統係「符合推送政策」嘅紙倉，唔等於實際送達或真錢成交。
+- **限價實驗**：`pullback`／`fib` 要實際觸價；`boundary` 止損向外取整，符合 0.8 ATR 下限。Fib TP1 取結構端點同 1R 較近者，低過 1R 仍然唔合格。只有通過紀律閘、已有入場價但未觸價嘅 `boundary`／`fib0786` 先寫入 `pending`。其後同訊號報價觸及原價，或之後已收市嘅 M30 觸價（BUY 睇 low、SELL 睇 high），重驗紀律先成交。成交 bar 同時穿 SL 就按跳空及滑點計止損，唔計同 bar TP。等滿 48 支已評估 bar 到期；窗口截斷無法核實成交就取消。結果記入 `pending_history`，未成交唔計勝率。
+
+### 新單方向及美元風險預算（預設不啟用）
+
+只影響主策略新訊號，包括新實驗掛單；唔改現有倉、已掛單嘅成交條款、舊帳或 S3。分析程式同紙倉應用相同設定；紙倉及單份報告重播會重新計算，取報告 `entry_controls` 同本機限制之中較嚴一方。設定錯誤、手數步長互不兼容或預算買唔到最小單位就拒開，唔會自動放寬或向上取整。
+
+- `XAUUSD_ENTRY_POLICY=baseline` 沿用原閘。`long_only` 拒絕 SELL；`strict_sell` 保留原 BUY，SELL 必須係已跌穿嘅 `breakout`、D1 同 H1 都係 `BEARISH`、`breakout_distance_atr` 喺 `[0, 0.5]`。中性、已收復跌穿位、追價或缺資料均唔沽。全部規則只可以收窄原入場條件。
+- 唔設 `XAUUSD_RISK_USD` 就沿用分級手數；啟用時設正數（例如 `20`），空字串同 `0` 都係無效設定。`XAUUSD_LOT_STEP` 預設 `0.01`，係預算模式下嘅最小入場量及步長，要按經紀商規格確認。每筆手數 = `min(原手數, 預算 / ((入場至止損價差 + 0.30) × 100))` 再向下取整至步長。唔為用盡預算加碼。例：$10 價差、0.02 lot、US$20 預算 → 0.01 lot，`risk_usd` 為 $10，另記 `planned_loss_usd` 為 $10.30（預留進出各 $0.15/oz）。`risk_amount` 仍然係每盎司價差。
+- 呢個係**逐筆計劃風險**，唔係組合或保證止蝕額。跳空可以超額；回測分段止賺仍以理論 1/3 計，冇模擬經紀商平倉步長。紙倉沿用報告價入場，風控仍會預留雙邊滑點。唔好將帳簿上嘅 R 當成固定 $20。
+
+### 回測對照（唔改 cron）
+
+`backtest.py` 預設保留舊基準：`BT_DAILY_MODE=legacy` 會睇到當日完整日線，有前視偏差。比較策略時用 `BT_DAILY_MODE=partial`，只用當刻已見嘅即日資料。以下選項預設關閉，逐項比較時保持同一批行情、成本、併發設定同出場模型：
+
+- `BT_PAPER_INPUTS=1`：用自適應 swing lookback 同鎖定 setup ATR，唔代表成交價或整個流程等同 paper。
+- `BT_REQUIRE_TREND=1`：D1／H1 至少一個方向明確支持交易，另一個唔可以相反。
+- `BT_DELAY_TRAIL=1`：hybrid／momentum-hold 照於 TP1 保本，等收市浮盈達 `TRAIL_PROFIT_ATR`（預設 2 ATR）先再收緊 trail。
+
+### 入場診斷
+
+`xauusd_diagnostics.py --paper` 只讀帳簿，分開正統同實驗倉。`backtest.py --entry-stats` 顯示同一套統計，回測 JSON 嘅 `entry_diagnostics` 亦有結果。按形態、時段、方向、市況分別列出樣本數、淨 R、每筆期望值、勝率同曾達 +1R 比例。期望值 = 合計淨 R ÷ 已平倉筆數（包括打和），按各引擎記錄嘅成交成本計。唔計未驗證、重複 ID 或回測期末標價 `End of data`。
+
+- `mfe_r`／`mae_r`：持倉期間觀察到嘅最大有利／不利價差，除以初始入場至止損距離，兩者都用正數表示，未扣出場成本。止損 bar 只計開市、模型判定先成交嘅 TP1 同止損／跳空價，避免計埋平倉後嘅高低位。同 bar 限價成交兼止損就只計止損路徑。呢啲係保守估算，唔係逐 tick 重建。
+- `entry_session`：按成交時間（回測用成交 bar 時戳）分為香港時間 08–15、16–20、21–04、05–07 點，唔跟夏令時間改。掛單等到成交先定時段，市況則保留落單時所見。
+- `market_regime`：信號 bar **之前** 20 段收市價變動，淨位移絕對值除以逐段絕對變動總和（`efficiency_20`）。比率 ≥ 0.30 按方向分升勢／跌勢，其餘為震盪。資料不足係 `UNKNOWN`；舊單缺乏浮盈浮虧資料唔當 0，另列有效樣本數。市況標籤唔改推送閘。
+
+### Walk-forward 入場驗證
+
+先定測試起日，保留之前嘅訓練資料。`--csv` 用單一來源 M30 或 H1，欄位 `datetime,Open,High,Low,Close,Volume`，時間係 UTC K 線開始時間，由舊至新、不重複。日線由同一批資料合成。`--days 60` 改用 Yahoo GC=F M30 期貨，**唔代表 OANDA 現貨**；超過 60 日轉 H1。日期按輸入數據時區，`--through` 包括指定嘅完整日，預設剔除今日。重現同一結果應保留相同 CSV 及配置，Yahoo 滾動窗口會變。
+
+研究程式預設 `hybrid`，固定 `partial` 日線、paper 輸入、單倉、只做市價。基準同兩個候選分開重跑：`trend` 只做上述市況同向突破；`no_chase` 拒絕沿突破方向超過原突破位 0.5 ATR 或缺乏距離資料嘅訊號。只可以否決首選，唔會即場換第二個 setup。
+
+每段只睇起點前已入場**且已平倉**嘅過去交易。基準同候選各至少 30 筆，候選累計淨 R 要大過 0 同基準，先可以喺下一段採用，否則沿用基準。逐段擴闊訓練窗口，持倉同冷卻跨段延續；測試結果按入場日歸段。`forward_r` 另量度入場後 1／3／6 支 bar 嘅扣成本方向回報，忽略止賺止蝕，只作事後診斷，唔參與揀策略。程式只輸出結果，唔寫帳簿或自動套用篩選；用過嚟改規則嘅日期唔可以再當新樣本外測試。
+
+### 第三輪：固定規則獨立重播
+
+`replay_controls.py` 只讀單一來源 UTC M30 CSV（同上欄位）。先喺每支 bar 記低首選，每次均否決落單，連原本有倉期間嘅機會都保留。再逐個方案獨立跑持倉、6 支冷卻同下一支先生效嘅新止損。受閘擋嘅首選唔會用同 bar 第二名補位。歷史單倉模型唔等於可疊倉嘅 cron。先前持倉會延續過 `--start`；按入場日歸段，剔除期末標價。`--folds` 只分段評估，**唔揀贏家或自動套用**。
+
+- `baseline`、`long_only`、`strict_sell` 各用原分級手數同 `_budget` 風控版重跑。研究 CLI 預算預設 US$20，步長 0.01；兩個研究 CLI 都會隔離外部新單設定。`net_usd` 用模擬成交手數；`usd_if_one_r_equals_budget` 只係 `淨 R × 預算` 嘅等風險折算，唔係實際手數盈虧。
+- 以 `hybrid` 為準，另逐項比較 `no_tp2`（TP1 後取消 TP2）、`no_be`（取消 TP1 保本底線，但同時啟動原 ATR trail，唔放寬原 SL）及 `delay_trail`（保留保本，等收市浮盈達 2 ATR 先收緊）。`same_entry_diagnostics` 固定同一批基準入場再計出場差額，可能重疊，唔可以當成組合盈利。
+- 固定 `partial` 日線、原引擎 H1 重採樣、鎖定入場 ATR、1.5 ATR trail、broker UTC−3、進出滑點各 $0.15/oz、零佣金。冇模擬可變點差、隔夜息或真實落單延遲。`--json` 輸出逐段、逐筆同拒單原因；全歷史重算需時。
+
+2026-12-23 覆核：已見過嘅 [五年資料](https://www.kaggle.com/datasets/ibnusabilputrautama/xauusd-oanda-2020-01-01-to-2026-07-06/versions/1)（2021-07-01 至 2026-06-30）原策略 −26.09R、只買 −0.27R、嚴格沽單 −2.63R。[另一份歷史匯出](https://huggingface.co/datasets/bunqi/OANDA_XAUUSD_Gold/tree/3b2c751e94a0bb45dd527554014d522bf3ebd7fd/1) 單獨重播 2026-07-01 至 11-29，三者分別為 −8.33R（53 筆）、−3.12R（18 筆）、−7.29R（35 筆）。兩份均係標示 OANDA 嘅第三方資料，未核實為券商成交。新增時段只買同嚴格沽單嘅每筆期望均差過基準；**冇證據支持改預設**。
+
+### 第四輪：重建 M30 入場，固定 hybrid
+
+`xauusd_entry.py` 直接由行情搵新機會，唔靠舊策略嘅成交紀錄。`replay_entries.py` 只讀同一來源嘅 UTC M30 CSV，唔連 TradingView、唔寫報告或帳簿、唔改推送。兩個方案獨立持倉，唔會一個突破開兩注。
+
+- `fresh`：用突破之前 20 支已收市 K 線定高低位。開市未越過該邊，收市越過多於上一支 ATR14 嘅 0.1 倍先成立，向下規則對稱。之前 6 支唔可以有任何一邊嘅越界收市（包括跳空越界），防止連續新高／新低重複起計。
+- `first_retest`：鎖住原突破位，只等之後 6 支內第一次回到距離 0.1 ATR 以內或穿過該位嘅影線。買入要陽燭，沽出要陰燭，收市仍喺突破方向 `(0, 0.5] ATR`。觸及原 SL／TP1、回試失敗、過期或者中途斷 bar 就取消，唔會用第二次回試補位。
+- 突破收市時用原有 `_breakout_stop`、`_staged_targets` 鎖定 SL、TP1、TP2 同突破 ATR。兩組都用確認後相鄰下一支 **Open**，唔倒填突破位。開市仍要喺突破一側，回試最多延伸 0.5 ATR。按報告整美元價位重驗止損距離 ≥ 0.8 ATR、TP 次序同未扣成本 TP1 回報風險比 ≥ 1。保留 K 線確認、趨勢、時段、急升跌及推送閘；只睇已完結 UTC 日線、齊兩支 M30 嘅完整 H1 同已收市 M30，時段按成交時刻計。前置歷史至少 30 個有行情嘅 UTC 日。
+- 成交 bar 已經會行原 `simulate_trade_on_bar`，該 bar 內稍後平倉唔會令同一個 Open 可以再入。單倉、入場後 6 支冷卻、進出各 US$0.15/oz、原分級手數、保本／trail 下一支生效。持倉跨段延續，按入場日計，剔除 `End of data`。`--policy`、`--risk-usd`、`--lot-step` 可明確指定第三輪入場限制；唔繼承 cron 環境設定。
+- `--preview` 只展示 CSV 最後一支**開市時**嘅訊號狀態，未計持倉／冷卻，唔係即時落單指示。`--json` 重播列出拒單原因、分段同逐筆；`breakout_bar`、`signal_date`、`entry_date` 分別係突破、確認同成交 bar 嘅 UTC 起始時間。`--with-legacy` 另重掃原策略（耗時）：`legacy_close` 重現舊基準，`legacy_open` 保留原訊號、部分日線、原 H1 及手數級別，改用下一支相鄰開市，跳過已穿止損或過咗 TP1 嘅報價。新舊同時改咗形態同趨勢取樣，所以唔可以將全部差額歸功於成交時點。
+
+2026-12-23 覆核：原五年（2021-07 至 2026-06）`legacy_open` 556 筆 −25.26R，`fresh` 61 筆 +0.72R。其中 27 筆嘅 TP1 回報風險比要取整價位先達 1；固定成交，額外每盎司來回扣 US$0.30 就變 −0.80R。較早、之前未用過嘅 [2015–2019 歷史](https://huggingface.co/datasets/bunqi/OANDA_XAUUSD_Gold/tree/3b2c751e94a0bb45dd527554014d522bf3ebd7fd/1) 中，`fresh` 52 筆 −13.39R，每筆 −0.2575R，差過同期 `legacy_open` 嘅 −0.0791R。2026-07 至 11-29 只有 5 筆 +2.10R。`first_retest` 三段合計只得 3 筆。**未證實有穩定盈利優勢，保留研究用途。**
+
+### 第六輪：價位精度 + 等價入場（研究）
+
+報告、紙倉、回測同分析器而家用 `xauusd_accounting.SetupPrices` 鎖到 **US$0.001**，新 JSON 帶 `stop_price` / `tp1_price` / `tp2_price`；舊只有 `$` 字串嘅紀錄照舊讀。**TP1 毛 ≥ 1:1** 同 **hybrid** 出場冇放寬。限價觸價用相同 mill 格，回測掛單用 `quoted_entry` 觸發。
+
+`replay_wait.py`（離線）固定買平／沽高 **US$0.30**，預設等 **3 支 M30**（可加 `--horizons 1,3,6`）。例：2026-07 至 11-29 逐筆 shadow（唔包組合冷卻）即時 14 筆 +1.31R，等 3 支 13 筆 +2.34R；**未改 live／cron**。重跑：
+
+```bash
+python3 replay_wait.py --csv XAUUSD_M30_HF_202601_202611_UTC.csv --start 2026-07-01 --through 2026-11-29 --json
+```
 
 ## 已知事故記錄
 
@@ -74,16 +144,35 @@ TradingView OANDA spot  →  PAXG-USD (yfinance, 現貨錨定, 差 ~$7)  →  GC
 # 完整分析（JSON）
 python3 analyze_v3.py --json --output ~/.hermes/reports/xauusd_v3_$(date +%Y-%m-%d).json
 
-# 紙交易全循環（seed + check）
+# 紙交易全循環（check + seed + S3，會寫入帳簿）
 python3 paper_trade.py
 
-# 歷史 backtest
+# 單份報告重播
 python3 paper_trade.py --backtest
 
-# Guard 離線測試（單一檔；全部測試請用下面嘅 run_tests.sh）
-python3 scripts/test_paper_trade_guards.py
+# 檢視現有紙倉（只讀；可加 --json）
+python3 xauusd_diagnostics.py --paper ~/.hermes/reports/paper_trade_log.json
+
+# 歷史行情對照（會寫回測報告到 ~/.hermes/reports）
+BT_DAILY_MODE=partial BT_PAPER_INPUTS=1 EXIT_MODEL=hybrid python3 backtest.py --days 60 --entry-stats
+
+# 入場驗證（日期為例；可加 --json，或將 --csv 檔名換成 --days 60）
+python3 walkforward_entry.py --csv xauusd_m30.csv --oos-start 2026-12-02 --through 2026-12-22 --folds 3
+
+# 固定策略對照（兩份 CSV 各自保留由 2020-01、2026-01 開始嘅前置歷史）
+python3 replay_controls.py --csv XAUUSD_M30_202001_202606_UTC.csv --start 2021-07-01 --through 2026-06-30 --folds 5 --risk-usd 20 --lot-step 0.01
+python3 replay_controls.py --csv XAUUSD_M30_HF_202601_202611_UTC.csv --start 2026-07-01 --through 2026-11-29 --folds 5 --json
+
+# 新入場（各自保留 2014-01、2020-01、2026-01 起嘅預熱資料；加 --with-legacy 跑埋舊基準）
+python3 replay_entries.py --csv XAUUSD_M30_201401_201912_UTC.csv --start 2015-01-01 --through 2019-12-31
+python3 replay_entries.py --csv XAUUSD_M30_202001_202606_UTC.csv --start 2021-07-01 --through 2026-06-30
+python3 replay_entries.py --csv XAUUSD_M30_HF_202601_202611_UTC.csv --start 2026-07-01 --through 2026-11-29 --json
+python3 replay_entries.py --csv xauusd_m30.csv --preview
+
+# Guard 離線測試（單一檔）
+bash run_tests.sh test_execution_controls.py
 
 # 全部測試 —— 掃 repo root 同 scripts/ 兩邊
 bash run_tests.sh
 ```
-> 跑測試一律用 `bash run_tests.sh`（唔好自己 `python3 test_*.py`：root glob 會漏晒 `scripts/` 嗰批 stacking / seed / path-overlay 斷言）。exit 0 = 全部 test pass 而且 run 期間冇 test 寫到 `~/.hermes/reports/*.json`。
+> 跑測試一律用 `bash run_tests.sh`（root glob 會漏 `scripts/` 入面嘅測試）。預設缺歷史 CSV 嘅測試可標示 `SKIPPED-data` 並以 0 退出，要另睇跳過清單同 live state 檢查。`RUN_TESTS_STRICT_DATA=1 bash run_tests.sh` 會將缺數據視為失敗。
