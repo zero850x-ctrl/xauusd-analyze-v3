@@ -36,7 +36,7 @@ import ta
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 from xauusd_accounting import (CONTRACT_MULTIPLIER, SLIPPAGE_TICKS, EntryControls, SetupPrices,
-                               price_contract_ok, price_text, price_units)
+                               entry_fill, price_text, quote_price, tighten_stop)
 from xauusd_diagnostics import (
     UNKNOWN, entry_breakdown, entry_session, excursion_fields, format_breakdown,
     update_excursions,
@@ -335,6 +335,7 @@ class Trade:
         self.market_regime = UNKNOWN
         self.efficiency_20 = None
         self.breakout_distance_atr = None
+        self.breakout_level = self.structure_target = None
 
         # State: 3 portions of 1/3 each
         self.tp1_hit = False
@@ -368,6 +369,21 @@ class Trade:
             self.entry_controls = controls.metadata()
         return plan.blocked
 
+    def close_remaining(self, fill, at, reason):
+        """Book only unsold thirds at an already costed fill. Never reprice a banked TP."""
+        if self.closed:
+            raise ValueError("Cannot close a settled trade twice")
+        move = (fill - self.entry_price) if self.side == 'BUY' else (self.entry_price - fill)
+        leg = move * (self.position_size / 3) * CONTRACT_MULTIPLIER
+        if not self.tp1_hit:
+            self.pnl_tp1 = leg
+        if not self.tp2_hit:
+            self.pnl_tp2 = leg
+        self.pnl_tp3 = leg
+        self.exit_price, self.exit_date, self.exit_reason = fill, at, reason
+        self.closed = True
+        return True
+
     @property
     def total_pnl(self):
         # P2 FIX: subtract commission from total PnL
@@ -394,6 +410,8 @@ class Trade:
             'market_regime': self.market_regime,
             'efficiency_20': self.efficiency_20,
             'breakout_distance_atr': self.breakout_distance_atr,
+            'breakout_level': self.breakout_level,
+            'structure_target': self.structure_target,
             **excursion_fields(distances, abs(self.entry_price - self.stop_price)),
         }
 
@@ -409,7 +427,7 @@ class Trade:
             'stop': self.stop_price,
             'tp1': self.tp1_price,
             'tp2': self.tp2_price,
-            'exit': round(self.exit_price, 2) if self.exit_price else None,
+            'exit': quote_price(self.exit_price) if self.exit_price is not None else None,
             'exit_reason': self.exit_reason,
             'bars_held': self.bars_held,
             'pnl': round(self.total_pnl, 2),
@@ -426,7 +444,7 @@ class Trade:
 
 
 def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open=None, exit_date=None,
-                          *, tp1_breakeven=True, keep_tp2=None, delay_trail=None):
+                          *, tp1_breakeven=True, keep_tp2=None, delay_trail=None, trail_after_tp2=False):
     """Process one bar for an open trade. Returns True if trade fully closed.
 
     P2 FIX (implemented 2026-08-07): bar_open drives intrabar path inference.
@@ -444,6 +462,8 @@ def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open
         keep_tp2 = not MOMENTUM_HOLD_EXIT or HYBRID_EXIT
     if delay_trail is None:
         delay_trail = BT_DELAY_TRAIL
+    if trail_after_tp2 and not (MOMENTUM_HOLD_EXIT and keep_tp2 and tp1_breakeven):
+        raise ValueError("The staged trail requires hybrid with TP1 breakeven and a live TP2")
     trade.bars_held += 1
 
     if BT_PAPER_INPUTS:
@@ -467,7 +487,7 @@ def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open
     # Compute effective stop before intrabar ordering so trail is respected.
     effective_stop = stop
     if trade.trail_active and trade.trail_stop is not None:
-        effective_stop = trade.trail_stop
+        effective_stop = (max if is_buy else min)(stop, trade.trail_stop)
     # 2026-10-03 HIGH1: freeze the PRE-BAR stop for the post-TP checks below.
     # TP1 may arm the BE tail mid-bar (momentum-hold); firing it same-bar
     # would assume the wick came after TP1, which OHLC cannot tell. A tail
@@ -499,25 +519,7 @@ def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open
         # Stop hit before any TP this bar: exit ALL open portions at stop price
         # (gap-aware: a bar that opened beyond the stop fills at the open).
         exit_price = _stop_fill(effective_stop, bar_open, is_buy, bar_low, bar_high)
-        portion = trade.position_size / 3
-        remaining = trade.position_size / 3
-        if is_buy:
-            if not trade.tp1_hit:
-                trade.pnl_tp1 = (exit_price - entry) * portion * CONTRACT_MULTIPLIER
-            if not trade.tp2_hit:
-                trade.pnl_tp2 = (exit_price - entry) * portion * CONTRACT_MULTIPLIER
-            trade.pnl_tp3 = (exit_price - entry) * remaining * CONTRACT_MULTIPLIER
-        else:
-            if not trade.tp1_hit:
-                trade.pnl_tp1 = (entry - exit_price) * portion * CONTRACT_MULTIPLIER
-            if not trade.tp2_hit:
-                trade.pnl_tp2 = (entry - exit_price) * portion * CONTRACT_MULTIPLIER
-            trade.pnl_tp3 = (entry - exit_price) * remaining * CONTRACT_MULTIPLIER
-        trade.exit_price = exit_price
-        trade.exit_date = exit_date
-        trade.exit_reason = 'Trailing stop' if trade.trail_active else 'Stop loss'
-        trade.closed = True
-        return True
+        return trade.close_remaining(exit_price, exit_date, 'Trailing stop' if pre_bar_trail else 'Stop loss')
 
     # ── TP1: exit 1/3 ──
     if tp1_in:
@@ -533,13 +535,12 @@ def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open
         # 2026-10-03 HIGH3: momentum-hold parity with paper_trade.py — TP1
         # arms the BE tail immediately (stop level offset so the fill lands on
         # entry exactly). The existing trail block below then tightens it.
-        if MOMENTUM_HOLD_EXIT and not trade.trail_active:
+        if MOMENTUM_HOLD_EXIT:
             trade.trail_active = True
-            # Removing the BE floor still arms the same immediate ATR trail.
-            # Never loosen the initial stop, even on a TP1 wick and reversal.
-            trade.trail_stop = stop
-            if tp1_breakeven:
-                trade.trail_stop = entry + SLIPPAGE_TICKS if is_buy else entry - SLIPPAGE_TICKS
+            # The profit arm can already be active below BE. Raise the floor
+            # without loosening an earlier, tighter stop.
+            floor = entry_fill(entry, trade.side) if tp1_breakeven else stop
+            trade.trail_stop = tighten_stop(stop, trade.trail_stop, floor, is_sell=not is_buy)
 
     # ── TP2: exit 1/3 ──
     # If the stop is also inside this candle, do not claim TP2 after a
@@ -556,94 +557,20 @@ def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open
             fill = tp2 + SLIPPAGE_TICKS
             trade.pnl_tp2 = (entry - fill) * trade.position_size / 3 * CONTRACT_MULTIPLIER
 
-    # ── Trailing stop for TP3 (last 1/3) ──
-    # Activate after 2×ATR profit, trail at 1.5×ATR
-    # 2026-08-08 FIX: trail update moved to end of bar (after all exit checks)
-    # to avoid look-ahead bias. The new trail takes effect from the NEXT bar.
-    remaining = trade.position_size / 3  # last 1/3
-
-    if is_buy:
-        # Check stop hit using the PRE-BAR stop (original or trail from a
-        # previous bar — never a tail armed by this bar's TP1; see HIGH1 note
-        # above). Gap-aware fill (HIGH2).
-        effective_stop = pre_bar_stop
-        if bar_low <= effective_stop:
-            # P2 FIX: slippage on stop exit (sell at bid → even lower for BUY stop)
-            # 2026-10-03 HIGH2: gap-aware (fills at the open when gapped over).
-            exit_price = _stop_fill(effective_stop, bar_open, True, bar_low, bar_high)
-            # P0 FIX: stop loss closes ALL remaining portions, not just tp3
-            # If tp1/tp2 haven't hit yet, they also exit at stop price (loss)
-            portion = trade.position_size / 3
-            if not trade.tp1_hit:
-                trade.pnl_tp1 = (exit_price - entry) * portion * CONTRACT_MULTIPLIER
-            if not trade.tp2_hit:
-                trade.pnl_tp2 = (exit_price - entry) * portion * CONTRACT_MULTIPLIER
-            trade.pnl_tp3 = (exit_price - entry) * remaining * CONTRACT_MULTIPLIER
-            trade.exit_price = exit_price
-            trade.exit_date = exit_date
-            # Label from PRE-BAR trail state: TP1 may have armed the BE tail
-            # this bar, but the fill is at the pre-bar stop (see freeze above).
-            trade.exit_reason = 'Trailing stop' if pre_bar_trail else 'Stop loss'
-            trade.closed = True
-            return True
-
-    else:  # SELL
-        # Same PRE-BAR-stop rule as the BUY branch (HIGH1 note above).
-        effective_stop = pre_bar_stop
-        if bar_high >= effective_stop:
-            # P2 FIX: slippage on stop exit (buy at ask → even higher for SELL stop)
-            # 2026-10-03 HIGH2: gap-aware (fills at the open when gapped over).
-            exit_price = _stop_fill(effective_stop, bar_open, False, bar_low, bar_high)
-            # P0 FIX: stop loss closes ALL remaining portions, not just tp3
-            portion = trade.position_size / 3
-            if not trade.tp1_hit:
-                trade.pnl_tp1 = (entry - exit_price) * portion * CONTRACT_MULTIPLIER
-            if not trade.tp2_hit:
-                trade.pnl_tp2 = (entry - exit_price) * portion * CONTRACT_MULTIPLIER
-            trade.pnl_tp3 = (entry - exit_price) * remaining * CONTRACT_MULTIPLIER
-            trade.exit_price = exit_price
-            trade.exit_date = exit_date
-            # Same PRE-BAR-trail rule as the BUY branch (see freeze above).
-            trade.exit_reason = 'Trailing stop' if pre_bar_trail else 'Stop loss'
-            trade.closed = True
-            return True
+    # Reversal following TP1: only the pre-bar stop can fill on this candle.
+    if stop_in:
+        fill = _stop_fill(pre_bar_stop, bar_open, is_buy, bar_low, bar_high)
+        return trade.close_remaining(fill, exit_date, 'Trailing stop' if pre_bar_trail else 'Stop loss')
 
     # ── Timeout: close after MAX_BARS_HELD bars ──
     if trade.bars_held >= MAX_BARS_HELD:
-        # P0 FIX: timeout closes ALL remaining portions at market close
-        portion = trade.position_size / 3
-        if is_buy:
-            if not trade.tp1_hit:
-                trade.pnl_tp1 = (bar_close - entry) * portion * CONTRACT_MULTIPLIER
-            if not trade.tp2_hit:
-                trade.pnl_tp2 = (bar_close - entry) * portion * CONTRACT_MULTIPLIER
-            trade.pnl_tp3 = (bar_close - entry) * remaining * CONTRACT_MULTIPLIER
-        else:
-            if not trade.tp1_hit:
-                trade.pnl_tp1 = (entry - bar_close) * portion * CONTRACT_MULTIPLIER
-            if not trade.tp2_hit:
-                trade.pnl_tp2 = (entry - bar_close) * portion * CONTRACT_MULTIPLIER
-            trade.pnl_tp3 = (entry - bar_close) * remaining * CONTRACT_MULTIPLIER
-        fill = (bar_close - SLIPPAGE_TICKS) if is_buy else (bar_close + SLIPPAGE_TICKS)
-        if is_buy:
-            if not trade.tp1_hit:
-                trade.pnl_tp1 = (fill - entry) * portion * CONTRACT_MULTIPLIER
-            if not trade.tp2_hit:
-                trade.pnl_tp2 = (fill - entry) * portion * CONTRACT_MULTIPLIER
-            trade.pnl_tp3 = (fill - entry) * remaining * CONTRACT_MULTIPLIER
-        else:
-            if not trade.tp1_hit:
-                trade.pnl_tp1 = (entry - fill) * portion * CONTRACT_MULTIPLIER
-            if not trade.tp2_hit:
-                trade.pnl_tp2 = (entry - fill) * portion * CONTRACT_MULTIPLIER
-            trade.pnl_tp3 = (entry - fill) * remaining * CONTRACT_MULTIPLIER
-        trade.exit_price = fill
-        trade.exit_date = exit_date
-        trade.exit_reason = f'Timeout ({MAX_BARS_HELD} bars)'
-        trade.closed = True
-        return True
+        fill = bar_close - SLIPPAGE_TICKS if is_buy else bar_close + SLIPPAGE_TICKS
+        return trade.close_remaining(fill, exit_date, f'Timeout ({MAX_BARS_HELD} bars)')
 
     # ── Update trailing stop AFTER all exit checks (takes effect next bar) ──
+    # Offline variant: only BE after TP1, then trail the runner after TP2.
+    if trail_after_tp2 and not trade.tp2_hit:
+        return False
     profit = bar_close - entry if is_buy else entry - bar_close
     if profit >= atr_val * TRAIL_PROFIT_ATR:
         trade.trail_active = True
@@ -652,14 +579,8 @@ def simulate_trade_on_bar(trade, bar_high, bar_low, bar_close, atr_val, bar_open
     # BE waits for a close at the profit threshold; once armed it stays armed.
     delay = delay_trail and MOMENTUM_HOLD_EXIT and not trade.trail_profit_reached
     if trade.trail_active and not delay:
-        if is_buy:
-            new_trail = bar_close - atr_val * TRAIL_STOP_ATR
-            if trade.trail_stop is None or new_trail > trade.trail_stop:
-                trade.trail_stop = new_trail
-        else:
-            new_trail = bar_close + atr_val * TRAIL_STOP_ATR
-            if trade.trail_stop is None or new_trail < trade.trail_stop:
-                trade.trail_stop = new_trail
+        new_trail = bar_close + (-1 if is_buy else 1) * atr_val * TRAIL_STOP_ATR
+        trade.trail_stop = tighten_stop(stop, trade.trail_stop, new_trail, is_sell=not is_buy)
 
     return False
 
@@ -745,7 +666,9 @@ def setups_to_trades(setups, current_price, atr, bar_idx, bar_date, daily_trend,
     """
     trades = []
     for s in setups:
-        direction = s['direction']
+        direction = s.get('direction')
+        if not isinstance(direction, str) or ('BUY' in direction) == ('SELL' in direction):
+            continue
         is_buy = 'BUY' in direction
         side = 'BUY' if is_buy else 'SELL'
         entry_mode = s.get('entry_mode', 'breakout')
@@ -762,8 +685,6 @@ def setups_to_trades(setups, current_price, atr, bar_idx, bar_date, daily_trend,
         # 呢個 gate 會被所有經 run_backtest 嘅 harness 繼承（yearly_breakdown、
         # analyze_entry_split、walkforward_*、reconcile_boundary、verify_*）。
         if not push_eligible(s):
-            continue
-        if not price_contract_ok(s):
             continue
         if BT_REQUIRE_TREND:
             trends = [(tf or {}).get('trend', 'NEUTRAL') for tf in (daily_trend, h1_trend)]
@@ -788,10 +709,7 @@ def setups_to_trades(setups, current_price, atr, bar_idx, bar_date, daily_trend,
             else:
                 continue
 
-        try:
-            prices = SetupPrices.from_setup(s)
-        except ValueError:
-            prices = None
+        prices = SetupPrices.from_setup(s)  # push_eligible has verified the bracket
         if prices is not None:
             entry_price, stop_price, tp1_price, tp2_price = (
                 prices.entry, prices.stop, prices.tp1, prices.tp2)
@@ -810,7 +728,7 @@ def setups_to_trades(setups, current_price, atr, bar_idx, bar_date, daily_trend,
 
         # Extract TP method from tp1 string
         tp1_method = 'unknown'
-        tp1_str = s.get('tp1', '')
+        tp1_str = str(s.get('tp1') or '')
         if '通道' in tp1_str:
             tp1_method = 'channel'
         elif '1:1 RR' in tp1_str:
@@ -838,10 +756,7 @@ def setups_to_trades(setups, current_price, atr, bar_idx, bar_date, daily_trend,
 
         # P2 FIX: apply slippage to entry price (worse fill for both BUY/SELL)
         quoted_entry = entry_price
-        if is_buy:
-            entry_price = (price_units(entry_price) + price_units(SLIPPAGE_TICKS)) / 1000
-        else:
-            entry_price = (price_units(entry_price) - price_units(SLIPPAGE_TICKS)) / 1000
+        entry_price = entry_fill(quoted_entry, side)
 
         # Validate: for BUY, stop < entry < tp; for SELL, tp < entry < stop
         if is_buy:
@@ -876,6 +791,8 @@ def setups_to_trades(setups, current_price, atr, bar_idx, bar_date, daily_trend,
         trade.market_regime = s.get('market_regime') or UNKNOWN
         trade.efficiency_20 = s.get('efficiency_20')
         trade.breakout_distance_atr = s.get('breakout_distance_atr')
+        trade.breakout_level = s.get('breakout_level')
+        trade.structure_target = s.get('structure_target')
         trades.append(trade)
 
     return trades
@@ -959,20 +876,8 @@ def process_pending_orders(pending_orders, bar_idx, bar_high, bar_low,
             pend_trade.max_favorable, pend_trade.max_adverse = update_excursions(
                 (0., 0.), pend_trade.entry_price, not is_buy, bar_high, bar_low,
                 bar_open=bar_open, stop_hit=pend_trade.stop_price, fill_bar=True)
-            pend_trade.exit_price = _stop_fill(
-                pend_trade.stop_price, bar_open, is_buy, bar_low, bar_high)
-            if is_buy:
-                dx = pend_trade.exit_price - pend_trade.entry_price
-            else:
-                dx = pend_trade.entry_price - pend_trade.exit_price
-            if not pend_trade.tp1_hit:
-                pend_trade.pnl_tp1 = dx * pend_trade.position_size / 3 * CONTRACT_MULTIPLIER
-            if not pend_trade.tp2_hit:
-                pend_trade.pnl_tp2 = dx * pend_trade.position_size / 3 * CONTRACT_MULTIPLIER
-            pend_trade.pnl_tp3 = dx * (pend_trade.position_size / 3) * CONTRACT_MULTIPLIER
-            pend_trade.exit_date = pend_trade.entry_date
-            pend_trade.exit_reason = 'Stop loss (same bar as fill)'
-            pend_trade.closed = True
+            fill = _stop_fill(pend_trade.stop_price, bar_open, is_buy, bar_low, bar_high)
+            pend_trade.close_remaining(fill, pend_trade.entry_date, 'Stop loss (same bar as fill)')
             pend_trade.bars_held = 1
             closed_trades.append(pend_trade)
             if last_trade_bar is not None:
@@ -1151,7 +1056,7 @@ def run_backtest(df_bars, df_day, verbose=False, *, entry_filter=None, strict=Fa
                 closed_trades.append(trade)
                 if verbose:
                     print(f"  [CLOSE] {trade.side} {trade.pattern_type} "
-                          f"entry={trade.entry_price:.0f} exit={trade.exit_price:.0f} "
+                          f"entry={price_text(trade.entry_price)} exit={price_text(trade.exit_price)} "
                           f"pnl={trade.total_pnl:+.2f} ({trade.exit_reason})")
             else:
                 still_open.append(trade)
@@ -1263,15 +1168,15 @@ def run_backtest(df_bars, df_day, verbose=False, *, entry_filter=None, strict=Fa
                     pending_orders.append((best, i))
                     if verbose:
                         print(f"  [PEND]  {best.side} {best.pattern_type} "
-                              f"limit entry={best.entry_price:.0f} stop={best.stop_price:.0f} "
-                              f"tp1={best.tp1_price:.0f}")
+                              f"limit entry={price_text(best.entry_price)} stop={price_text(best.stop_price)} "
+                              f"tp1={price_text(best.tp1_price)}")
             else:
                 open_trades.append(best)
                 last_trade_bar = i
                 if verbose:
                     print(f"  [OPEN]  {best.side} {best.pattern_type} "
-                          f"entry={best.entry_price:.0f} stop={best.stop_price:.0f} "
-                          f"tp1={best.tp1_price:.0f} tp2={best.tp2_price:.0f} "
+                          f"entry={price_text(best.entry_price)} stop={price_text(best.stop_price)} "
+                          f"tp1={price_text(best.tp1_price)} tp2={price_text(best.tp2_price)} "
                           f"pos={best.position_size} aligned={best.daily_aligned}")
 
     # Data ended with trades still open: mark them at the last close.
@@ -1516,10 +1421,10 @@ def generate_report(stats, trades, per_pattern=None, days=60):
             date_str = t.entry_date.strftime('%m/%d %H:%M')
         else:
             date_str = str(t.entry_date)[:11]
-        exit_str = f"{t.exit_price:.0f}" if t.exit_price else "N/A"
+        exit_str = f"{price_text(t.exit_price)}" if t.exit_price else "N/A"
         trade_rows.append(
             f"| {i} | {date_str} | {t.side} | {t.pattern_type} | "
-            f"{t.entry_price:.0f} | {exit_str} | {t.exit_reason} | "
+            f"{price_text(t.entry_price)} | {exit_str} | {t.exit_reason} | "
             f"{t.bars_held} | {pnl_str} {pnl_icon} |"
         )
 

@@ -35,8 +35,8 @@ import yfinance as yf
 
 from xauusd_accounting import (
     CONTRACT_MULTIPLIER, HKT, SLIPPAGE_TICKS, EntryControls, SetupPrices, counts_toward_r as _counts_toward_r,
-    is_experimental as _is_experimental, price_contract_ok, quote_price, realized_r_on,
-    stop_risk_usd, trusted_closes,
+    entry_fill, is_experimental as _is_experimental, price_contract_ok, price_text, quote_price,
+    realized_r_on, stop_risk_usd, tighten_stop, trusted_closes,
 )
 from xauusd_diagnostics import UNKNOWN, entry_session, excursion_fields, update_excursions
 
@@ -381,6 +381,23 @@ def _setup_price(s, key):
     return float(s[key].split("$")[1].split(" ")[0])
 
 
+def _entry_prices(setup, current_price):
+    """Use the same validated, unslipped bracket for seeding and historical replay."""
+    if not price_contract_ok(setup):
+        raise ValueError("Invalid numeric bracket or TP1 below 1R")
+    prices = SetupPrices.from_setup(setup)
+    if prices is not None:
+        return prices
+    # A pre-mill report may only have dollar labels. Do not reinterpret its
+    # old eligibility flag using levels rounded for display by the old writer.
+    levels = (_parse_entry_from_setup(setup, current_price),
+              float(str(setup["stop_loss"]).replace("$", "").replace(",", "")),
+              _setup_price(setup, "tp1"), _setup_price(setup, "tp2"))
+    if any(v is None or not math.isfinite(v) for v in levels):
+        raise ValueError("Missing or nonfinite legacy level")
+    return SetupPrices.at(_norm_dir(setup.get("direction")), *levels)
+
+
 def _last_close_dt(log):
     """Most recent close timestamp from history."""
     latest = None
@@ -564,7 +581,7 @@ def _trade_signal_key(trade):
 
 def _format_entry(px):
     v = _finite_px(px)
-    return f"{v:.2f}" if v is not None else "?"
+    return price_text(v, cents=True) if v is not None else "?"
 
 
 def _iter_log_records(log):
@@ -822,7 +839,7 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
                 "pnl_r": round(total_r, 2),
                 "bars_held": bars_held,
                 "exit_model": exit_pin,
-                "close_price": round(fill, 2),
+                "close_price": quote_price(fill),
                 "tp1_hit": tp1_hit,
                 "tp2_hit": tp2_hit,
                 "verified": verified,
@@ -849,9 +866,10 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
             # fills at entry∓slippage = loss). A bar that GAPS through BE
             # fills at open∓slippage instead — a small realised loss, which
             # is the honest outcome.
-            if momentum_hold and not trail_active:
+            if momentum_hold:
                 trail_active = True
-                trail_stop = (entry - SLIPPAGE_TICKS) if is_sell else (entry + SLIPPAGE_TICKS)
+                floor = entry_fill(entry, "SELL" if is_sell else "BUY")
+                trail_stop = tighten_stop(stop, trail_stop, floor, is_sell=is_sell)
 
         # Momentum-hold: fixed TP2 retired once TP1 arms the BE/trail tail;
         # the tail exits via trail (or timeout) so winners can run. Hybrid
@@ -887,7 +905,7 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
                 "pnl_r": round(total_r, 2),
                 "bars_held": bars_held,
                 "exit_model": exit_pin,
-                "close_price": round(fill, 2),
+                "close_price": quote_price(fill),
                 "tp1_hit": tp1_hit,
                 "tp2_hit": tp2_hit,
                 "verified": verified,
@@ -909,7 +927,7 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
                 "pnl_r": round(total_r, 2),
                 "bars_held": bars_held,
                 "exit_model": exit_pin,
-                "close_price": round(fill, 2),
+                "close_price": quote_price(fill),
                 "tp1_hit": tp1_hit,
                 "tp2_hit": tp2_hit,
                 "verified": verified,
@@ -929,16 +947,8 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
         # 2026-09-28: 門檻同距離以前係寫死嘅 2.0 / 1.5 → 兩個 env 變數完全冇效。
         if (tp2_hit or profit >= TRAIL_PROFIT_ATR * atr
                 or (momentum_hold and tp1_hit)):
-            if is_sell:
-                new_trail = close_px + TRAIL_STOP_ATR * atr
-                if trail_stop is None or new_trail < trail_stop:
-                    trail_stop = new_trail
-                trail_stop = min(trail_stop, stop)
-            else:
-                new_trail = close_px - TRAIL_STOP_ATR * atr
-                if trail_stop is None or new_trail > trail_stop:
-                    trail_stop = new_trail
-                trail_stop = max(trail_stop, stop)
+            new_trail = close_px + TRAIL_STOP_ATR * atr if is_sell else close_px - TRAIL_STOP_ATR * atr
+            trail_stop = tighten_stop(stop, trail_stop, new_trail, is_sell=is_sell)
             trail_active = True
 
     return {
@@ -951,9 +961,10 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
         "tp1_hit": tp1_hit,
         "tp2_hit": tp2_hit,
         "trail_active": trail_active,
-        "trail_stop": round(trail_stop, 2) if trail_stop is not None else None,
-        "r_tp1": round(r_tp1, 4),
-        "r_tp2": round(r_tp2, 4),
+        # Checkpoint state is input to the next bar, not a display value.
+        "trail_stop": trail_stop,
+        "r_tp1": r_tp1,
+        "r_tp2": r_tp2,
         "last_bar_time": last_bar_dt.strftime('%Y-%m-%dT%H:%M:%SZ') if last_bar_dt is not None else None,
     }
 
@@ -1932,7 +1943,7 @@ def _fill_pending(log, order, bar_dt, bar_open, high, low, data_source, now_iso,
                                        bar_open=bar_open, stop_hit=stop, fill_bar=True)
         trade.update({
             **excursion_fields(distances, abs(entry - stop)),
-            "status": "CLOSED", "result": "SL", "close_price": round(fill, 2),
+            "status": "CLOSED", "result": "SL", "close_price": quote_price(fill),
             "pnl_r": round(r, 2), "bars_held": 1, "tp1_hit": False, "tp2_hit": False,
             "verified": True, "data_source": data_source,
             "close_data_source": data_source, "close_bar_time": _iso_z(bar_dt),
@@ -1940,11 +1951,11 @@ def _fill_pending(log, order, bar_dt, bar_open, high, low, data_source, now_iso,
         })
         log["history"].append(trade)
         print(f"  🔴 FILL+SL: {trade['id']} {trade['direction']} {trade.get('pattern', '?')} "
-              f"@ {entry:.2f} stopped on the fill bar ({r:+.2f}R)")
+              f"@ {_format_entry(entry)} stopped on the fill bar ({r:+.2f}R)")
     else:
         log["trades"].append(trade)
         print(f"  ✅ Filled: {trade['id']} {trade['direction']} {trade.get('pattern', '?')} "
-              f"limit @ {entry:.2f} (bar {_iso_z(bar_dt)}, order {order.get('pending_id')})")
+              f"limit @ {_format_entry(entry)} (bar {_iso_z(bar_dt)}, order {order.get('pending_id')})")
     reason = "level touched at a report tick" if at_tick else "level traded"
     _resolve_pending(log, order, "FILLED", reason, now_iso, trade_id=trade["id"])
 
@@ -2088,8 +2099,6 @@ def seed_trades(data, setups=None):
     placed_count = 0
     skipped = 0
     for s in setups:
-        direction = s["direction"]
-        is_sell = _norm_dir(direction) == "SELL"
         seedable = _setup_is_seedable(s)
         resting = not seedable and _is_pending_candidate(s)
 
@@ -2102,26 +2111,12 @@ def seed_trades(data, setups=None):
             skipped += 1
             print(f"  ⏭️  Skip {s.get('pattern', '?')} — cron_push_eligible=false")
             continue
-        if not price_contract_ok(s):
-            skipped += 1
-            print(f"  ⏭️  Skip {s.get('pattern', '?')} — invalid price contract")
-            continue
-
         # ── Parse entry price ──
         try:
-            prices = SetupPrices.from_setup(s)
-            if prices is not None:
-                entry, stop, tp1, tp2 = prices.entry, prices.stop, prices.tp1, prices.tp2
-            else:
-                entry = _parse_entry_from_setup(s, current_price)
-                if entry is None:
-                    continue
-                stop = float(str(s["stop_loss"]).replace("$", "").replace(",", ""))
-                tp1 = _setup_price(s, "tp1")
-                tp2 = _setup_price(s, "tp2")
-                entry, stop, tp1, tp2 = map(quote_price, (entry, stop, tp1, tp2))
-
-            risk = abs(entry - stop)
+            prices = _entry_prices(s, current_price)
+            entry, stop, tp1, tp2 = prices.entry, prices.stop, prices.tp1, prices.tp2
+            is_sell = _norm_dir(s.get("direction")) == "SELL"
+            risk = abs(prices.risk)
             if not math.isfinite(risk) or risk <= 0:
                 continue
             # Reject a stale setup if the latest report price has already
@@ -2137,8 +2132,9 @@ def seed_trades(data, setups=None):
                 skipped += 1
                 print(f"  ⏭️  Skip {s.get('pattern', '?')} — current price crossed stop")
                 continue
-            rr_tp1 = abs(entry - tp1) / risk
-        except (IndexError, KeyError, TypeError, ValueError, AttributeError):
+        except (IndexError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            skipped += 1
+            print(f"  ⏭️  Skip {s.get('pattern', '?')} — invalid setup prices: {exc}")
             continue
 
         pattern = s.get("pattern", "?")
@@ -2216,10 +2212,10 @@ def seed_trades(data, setups=None):
             "tp2_price": tp2,
             "entry_price": entry,
             "price_decimals": 3,
-            "risk_amount": round(risk, 3),
+            "risk_amount": risk,
             "risk_usd": stop_risk_usd(entry, stop, vol),
-            "rr_tp1": round(rr_tp1, 4),
-            "rr_tp1_net": prices.net_rr1 if prices is not None else None,
+            "rr_tp1": prices.rr1 if "stop_price" in s else round(abs(entry - tp1) / risk, 4),
+            "rr_tp1_net": prices.net_rr1 if "stop_price" in s else None,
             **terms,
             "cron_push_eligible": True,
             # 2026-09-24（外審 finding 5）: 記 provenance。seeding 刻意唔受
@@ -2260,8 +2256,8 @@ def seed_trades(data, setups=None):
                      "status": "PENDING", "bars_waited": 0, **trade}
             log.setdefault("pending", []).append(order)
             placed_count += 1
-            print(f"  📌 Resting: {order['pending_id']} {my_dir} {pattern} limit @ {entry:.2f} "
-                  f"SL={stop:.2f} TP1={tp1:.2f} vol={vol} (expires after {PENDING_MAX_BARS} bars)")
+            print(f"  📌 Resting: {order['pending_id']} {my_dir} {pattern} limit @ {_format_entry(entry)} "
+                  f"SL={_format_entry(stop)} TP1={_format_entry(tp1)} vol={vol} (expires after {PENDING_MAX_BARS} bars)")
             continue
         trade = {"id": _next_trade_id(log, todays_date), "seeded_date": todays_date,
                  "seeded_time": now_iso, "entry_session": entry_session(now_iso),
@@ -2269,7 +2265,7 @@ def seed_trades(data, setups=None):
         log["trades"].append(trade)
         new_count += 1
         print(f"  ✅ Seeded: {trade['id']} {'SELL' if is_sell else 'BUY'} {s.get('pattern', '?')} "
-              f"@ {entry:.2f} SL={stop:.2f} TP1={tp1:.2f} vol={vol}")
+              f"@ {_format_entry(entry)} SL={_format_entry(stop)} TP1={_format_entry(tp1)} vol={vol}")
 
     if new_count or placed_count:
         save_log(log)
@@ -2748,7 +2744,7 @@ def check_outcomes(data):
         trade["floating_pnl"] = round(floating, 2)
         trade["bars_held"] = sim["bars_held"]
         still_live.append(trade)
-        print(f"  📊 LIVE: {trade['id']} {trade['direction']} entry={entry:.2f} float={floating:+.2f} ({sim['bars_held']} bars)")
+        print(f"  📊 LIVE: {trade['id']} {trade['direction']} entry={_format_entry(entry)} float={floating:+.2f} ({sim['bars_held']} bars)")
 
     # Preserve all records that were not closed during this run, including
     # historical CANCELLED/CLOSED/partially-closed records. Newly closed LIVE
@@ -2778,8 +2774,8 @@ def report_status(data):
         floats = t.get("floating_pnl", 0)
         pattern = t.get("pattern", "?")
         bars = t.get("bars_held", 0)
-        return (f"  {t.get('id', '?')} {direction} {pattern} entry={entry:.2f} SL={sl:.2f} "
-                f"TP1={tp1:.2f} float={floats:+.2f} ({bars} bars)")
+        return (f"  {t.get('id', '?')} {direction} {pattern} entry={_format_entry(entry)} SL={_format_entry(sl)} "
+                f"TP1={_format_entry(tp1)} float={floats:+.2f} ({bars} bars)")
 
     print("=" * 60)
     print("📋 PAPER TRADE STATUS")
@@ -2828,7 +2824,8 @@ def report_status(data):
             scalp = " ⚠️SCALP" if bars < MIN_HOLDING_BARS else ""
             unv = " ❌UNVERIFIED" if not _counts_toward_r(h) else ""
             tag = " 🧪" if _is_experimental(h) else ""
-            print(f"  {h.get('id', '?')} {result} {direction} {pattern} @ {close:.2f} ({r:+.1f}R, {bars} bars){scalp}{unv}{tag}")
+            print(f"  {h.get('id', '?')} {result} {direction} {pattern} @ {_format_entry(close)} "
+                  f"({r:+.1f}R, {bars} bars){scalp}{unv}{tag}")
     else:
         print("\n ✅ CLOSED: none")
 
@@ -3084,8 +3081,6 @@ def run_backtest(data):
 
     for s in setups:
         pattern = s.get("pattern", "?")
-        direction = s.get("direction", "BUY")
-        side = _norm_dir(direction) or "BUY"
         eligible = s.get("cron_push_eligible", False)
 
         if eligible is not True:
@@ -3097,22 +3092,15 @@ def run_backtest(data):
             continue
 
         try:
-            entry = _parse_entry_from_setup(s, current_price)
-            if entry is None:
-                continue
-            # seed_trades judges the RAW setup entry (shape / crossed stop /
-            # discipline SL floor). Slippage is only the simulated fill, so it
-            # is applied AFTER those checks — applying it first let a setup
-            # whose stop sits 0.10 on the wrong side of the entry pass the
-            # shape check live would have failed (2026-10-11 review).
-            entry_raw = entry
-            stop = float(s["stop_loss"].replace("$", "").replace(",", ""))
-            tp1 = _setup_price(s, "tp1")
-            tp2 = _setup_price(s, "tp2")
-        except (IndexError, ValueError, AttributeError):
+            # Apply slippage only after the same unslipped discipline checks as seeding.
+            prices = _entry_prices(s, current_price)
+            entry_raw, stop, tp1, tp2 = prices.entry, prices.stop, prices.tp1, prices.tp2
+            direction = s["direction"]
+            side = _norm_dir(direction)
+        except (IndexError, KeyError, TypeError, ValueError, AttributeError):
             continue
 
-        if abs(entry_raw - stop) <= 0:
+        if prices.risk == 0:
             continue
 
         # ── Live seeding guards (2026-10-10 review) ──
@@ -3139,7 +3127,7 @@ def run_backtest(data):
             continue
 
         # Match backtest adverse entry fill: BUY pays ask, SELL sells bid.
-        entry = entry_raw - SLIPPAGE_TICKS if side == "SELL" else entry_raw + SLIPPAGE_TICKS
+        entry = entry_fill(entry_raw, side)
 
         sim = _simulate_staged_exit(
             bars, entry, stop, tp1, tp2, side, atr, seed_dt=seed_dt,
@@ -3154,7 +3142,8 @@ def run_backtest(data):
         unv = "" if verified else " ❌UNVERIFIED"
         path = (f" MFE/MAE {sim['mfe_r']:.2f}/{sim['mae_r']:.2f}R"
                 if verified and sim.get("mfe_r") is not None else "")
-        print(f"  {pattern}: {direction} entry={entry:.2f} SL={stop:.2f} TP1={tp1:.2f} → {status} ({pnl_r:+.1f}R, {bars_held} bars){path}{scalp}{unv}")
+        print(f"  {pattern}: {direction} entry={_format_entry(entry)} SL={_format_entry(stop)} "
+              f"TP1={_format_entry(tp1)} → {status} ({pnl_r:+.1f}R, {bars_held} bars){path}{scalp}{unv}")
 
         result_record = {
             "pattern": pattern,

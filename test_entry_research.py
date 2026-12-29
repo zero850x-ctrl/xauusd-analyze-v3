@@ -106,11 +106,15 @@ class ContextTests(Sandbox):
         for side, trend, sign in (("BULLISH", BULL, 1), ("BEARISH", BEAR, -1)):
             for distance, expected in ((5., True), (5.01, False), (-2., True)):
                 level = 3600 - sign * distance
-                s, _ = av._emit_breakout(side, {"type": "Test"}, 3600, 10, trend, trend,
+                # Give the synthetic break enough structural space to reach 1R.
+                # A cached eligibility flag must not admit the 0.618R fallback.
+                pattern = {"type": "Test", "target": 3600 + sign * 30}
+                s, _ = av._emit_breakout(side, pattern, 3600, 10, trend, trend,
                                          av.trail_stop_text(10), level, True, .02,
                                          {"price": 3610}, {"price": 3590}, [])
                 self.assertAlmostEqual(s["breakout_distance_atr"], distance / 10)
-                s.update(cron_push_eligible=True, push_suppressed=False, entry_price=3600)
+                self.assertEqual(s["rr_tp1"], 1)
+                s.update(cron_push_eligible=True, push_suppressed=False)
                 t, = bt.setups_to_trades([s], 3600, 10, 0, NOW, trend, trend)
                 self.assertEqual(wf.accepts("no_chase", t), expected)
             t.breakout_distance_atr = None

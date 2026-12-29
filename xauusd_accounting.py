@@ -26,6 +26,18 @@ def quote_price(value):
     return price_units(value) / PRICE_SCALE
 
 
+def entry_fill(quote, side):
+    """Adverse simulation fill; a resting order still triggers at the quote."""
+    sign = {"BUY": 1, "SELL": -1}[side]
+    return (price_units(quote) + sign * price_units(SLIPPAGE_TICKS)) / PRICE_SCALE
+
+
+def tighten_stop(original, previous, proposed, *, is_sell):
+    """A newly armed BE or trail may only reduce risk, even on a resumed trade."""
+    choose = min if is_sell else max
+    return choose(original, previous if previous is not None else original, quote_price(proposed))
+
+
 def price_text(value, *, cents=False):
     """No loss of quoted precision. Keep legacy whole-dollar labels compact."""
     text = f"{quote_price(value):.3f}"
@@ -69,15 +81,12 @@ class SetupPrices:
 
     @property
     def structural(self):
-        if min(self.entry, self.stop, self.tp1, self.tp2, self.risk) <= 0:
-            return False
-        if self.stop < self.entry:
-            return self.stop < self.entry < self.tp1 < self.tp2
-        return self.tp2 < self.tp1 < self.entry < self.stop
+        return (min(self.entry, self.stop, self.tp1, self.tp2, self.risk) > 0
+                and 0 < self.rr1 < self.rr2)
 
     @property
     def eligible(self):
-        return self.structural and 1 <= self.rr1 < self.rr2
+        return self.structural and self.rr1 >= 1
 
     def fields(self):
         return dict(entry_price=self.entry, stop_price=self.stop, tp1_price=self.tp1,
@@ -89,7 +98,10 @@ class SetupPrices:
         """None means a text-only legacy report. A partial new contract is never legacy."""
         if "price_decimals" not in setup and not any(k in setup for k in _LEVEL_KEYS[1:]):
             return None
-        side, = (v for v in ("BUY", "SELL") if v in str(setup.get("direction", "")))
+        direction = str(setup.get("direction", "")).strip()
+        if direction not in ("BUY", "SELL", "🟢 BUY", "🔴 SELL"):
+            raise ValueError("Invalid numeric setup direction")
+        side = direction.split()[-1]
         values = tuple(setup.get(k) for k in _LEVEL_KEYS)
         if setup.get("price_decimals", 3) != 3 or not all(
                 type(v) in (int, float) and 0 < v < math.inf for v in values):
@@ -102,19 +114,20 @@ class SetupPrices:
 
 def price_contract_ok(setup):
     """Recheck new reports at consumption time, even if an eligibility flag is stale."""
+    if not isinstance(setup, dict):
+        return False
     try:
         prices = SetupPrices.from_setup(setup)
     except (ValueError, OverflowError, DecimalException):
         return False
     if prices is None:
         return True
-    if not prices.structural:
+    if not prices.eligible:
         return False
-    for key in ("rr_tp1", "rr_tp1_net", "risk_amount"):
-        if key in setup and setup[key] != getattr(prices, {"rr_tp1": "rr1", "rr_tp1_net": "net_rr1",
-                                                       "risk_amount": "risk"}[key]):
-            return False
-    return True
+    derived = {"rr_tp1": prices.rr1, "rr_tp1_net": prices.net_rr1,
+               "rr_tp2": prices.rr2, "risk_amount": prices.risk}
+    return all(key not in setup or (type(setup[key]) in (int, float) and setup[key] == value)
+               for key, value in derived.items())
 
 
 def setup_rr_text(setup):

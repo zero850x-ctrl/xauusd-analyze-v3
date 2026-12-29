@@ -28,7 +28,7 @@ import tempfile
 from datetime import datetime, timezone
 
 from xauusd_accounting import (
-    HKT, is_experimental as _is_experimental, realized_r_on,
+    HKT, SetupPrices, is_experimental as _is_experimental, price_contract_ok, price_text, realized_r_on,
     setup_risk_text, setup_rr_text, trusted_closes,
 )
 from xauusd_diagnostics import REGIME_LABELS
@@ -391,6 +391,9 @@ def record_push(data, candidates):
 
 
 def build_format_a(data, candidates):
+    candidates = [s for s in candidates if price_contract_ok(s)]
+    if not candidates:
+        return ""
     lines = []
     n = len(candidates)
     lines.append("🚨 HIGH QUALITY SIGNAL — XAUUSD")
@@ -404,23 +407,28 @@ def build_format_a(data, candidates):
         emoji = "🟢" if is_buy else "🔴"
         pat = (s.get("pattern") or "").replace("🔺 ", "").replace("🔻 ", "")
         lines.append(f"{emoji} {clean_dir} {pat} {s.get('confidence') or ''}".rstrip())
-        lines.append(f"**入場: ${_clean_price(s.get('entry_price'))}**")
-        lines.append(f"**止損: ${_clean_price(s.get('stop_loss'))}**")
-        lines.append(f"**TP1: ${_clean_price(s.get('tp1'))} (1/3)**")
-        if s.get("tp2"):
+        prices = SetupPrices.from_setup(s)
+        if prices is not None:
+            entry, stop, tp1, tp2 = map(price_text, (prices.entry, prices.stop, prices.tp1, prices.tp2))
+            s = {**s, **prices.fields()}
+        else:
+            entry, stop, tp1, tp2 = (_clean_price(s.get(k)) for k in ("entry_price", "stop_loss", "tp1", "tp2"))
+        lines.append(f"**入場: ${entry}**")
+        lines.append(f"**止損: ${stop}**")
+        lines.append(f"**TP1: ${tp1} (1/3)**")
+        if tp2:
             # 2026-09-28: momentum-hold 之下 TP2 已經停用（paper_trade 條件短路），
             # 唔可以再寫死「(1/3)」—— 用戶就係睇住呢行以為仲有第二級止賺（真事故）。
             # 讀 producer 出嘅 tp2_active，唔喺呢度自己讀環境變數推導（唔要第四份實作）。
             # ⚠️ 缺欄位時**兩邊都唔主張**：印「(1/3)」= 重演今次事故；印「停用」= 鏡像版
             # 假主張（legacy 之下 TP2 真係會 fire）。所以三態，唔係二態。
             _tp2_active = s.get("tp2_active")
-            _tp2_px = _clean_price(s.get('tp2'))
             if _tp2_active is True:
-                lines.append(f"**TP2: ${_tp2_px} (1/3)**")
+                lines.append(f"**TP2: ${tp2} (1/3)**")
             elif _tp2_active is False:
-                lines.append(f"**TP2: ${_tp2_px} — ⚠️ 停用**")
+                lines.append(f"**TP2: ${tp2} — ⚠️ 停用**")
             else:
-                lines.append(f"**TP2: ${_tp2_px} (狀態未確認 — 以引擎為準)**")
+                lines.append(f"**TP2: ${tp2} (狀態未確認 — 以引擎為準)**")
         # 尾倉計劃（momentum-hold: 餘下 2/3 移動止損；hybrid: SL→BE + trail，
         # TP2 後尾倉 1/3；legacy: 放飛尾倉）—— 由 exit_fields 產生，三個模式都
         # 準確，所以直接照印。
@@ -546,7 +554,9 @@ def main():
         gc_note = "⚠️ 數據源: GC=F fallback — 訊號不可靠，僅供參考"
 
     # 2. 候選 = push_candidates（code 已預濾 cron_push_eligible && !push_suppressed）
-    candidates = list(data.get("push_candidates") or [])
+    # Check before dedup/send, not only in the text formatter. A stale flag
+    # must not make an invalid numeric order suppress the next valid one.
+    candidates = [s for s in data.get("push_candidates") or [] if price_contract_ok(s)]
     if gc_note:
         candidates = []  # GC=F fallback 一律唔推
 

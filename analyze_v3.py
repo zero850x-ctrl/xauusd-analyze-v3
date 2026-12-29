@@ -2546,14 +2546,12 @@ def cron_push_eligible(setup):
     # 內追同一方向 = V 型反彈陷阱 (9/4 追沽 6 筆全滅 −$2,200+)
     if setup.get('post_spike_blocked'):
         return False
-    # Must have TP targets — no naked entries
-    tp1_str = str(setup.get('tp1', ''))
-    if not tp1_str or tp1_str == '0' or '$0' in tp1_str:
-        return False
-    # Must have SL — risk guard (138-sample: no-SL 51.4% win, but tail risk)
-    sl_str = str(setup.get('stop_loss', ''))
-    if not sl_str or sl_str == '0' or '$0' in sl_str:
-        return False
+    # Only legacy setups rely on labels. Numeric brackets were re-graded above.
+    if 'stop_price' not in setup:
+        for key in ('tp1', 'stop_loss'):
+            label = str(setup.get(key) or '')
+            if not label or label == '0' or '$0' in label:
+                return False
     priority = setup.get('priority', 99)
     entry_mode = setup.get('entry_mode', 'breakout')
     if entry_mode in ('pullback', 'boundary', 'fib', 'fib0786'):
@@ -4349,6 +4347,11 @@ def _emit_breakout(side, pattern, current_price, atr, daily_trend, h1_trend,
     distance = current_price - trigger_level if order == 'BUY' else trigger_level - current_price
     setup['breakout_level'] = float(trigger_level)
     setup['breakout_distance_atr'] = float(distance / atr) if already_broken and atr > 0 else None
+    if already_broken:
+        # Research reference, not a take-profit. A late quote must not move the
+        # projected swing another dollar further away for every dollar chased.
+        projection, _ = _compute_tp1(pattern, float(trigger_level), risk, order)
+        setup['structure_target'] = quote_price(projection)
     return setup, add_level
 
 
