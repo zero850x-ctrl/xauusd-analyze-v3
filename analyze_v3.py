@@ -109,12 +109,18 @@ Architecture: fetch_data → add_indicators → find_swings → detect patterns
 → inject kline scores (step 7b) → generate report (reuses kline_* fields)
 """
 
-import os, json, argparse, sys
+import os, json, argparse, sys, math
 from datetime import datetime, timezone, timedelta
 import pandas as pd
 import numpy as np
 import yfinance as yf
 import ta
+
+from xauusd_accounting import (
+    PRICE_SCALE, EntryControls, SetupPrices, price_contract_ok, price_text, price_units,
+    quote_price, rr_text, setup_risk_text, setup_rr_text, stop_risk_usd,
+)
+from xauusd_diagnostics import market_regime
 
 # TradingView data feed (preferred for spot XAUUSD)
 try:
@@ -171,6 +177,27 @@ def _env_float(name, default, tag, allow_zero=False):
         desc = "唔係有限非負數" if allow_zero else "唔係有限正數"
         print(f"⚠️ [{tag}] {name}={raw!r} {desc} — 用預設 {default}")
         return float(default)
+    return val
+
+
+def _env_int(name, default, tag, lo, hi):
+    """Parse-safe signed integer env read, inclusive range [lo, hi].
+
+    同 `_env_float` 同一契約（壞值 warn + 用預設，唔 crash），但容許負數 ——
+    broker UTC offset 預設就係 -3。同 paper_trade.py 嘅同名 helper **行為必須
+    一致**（逐個壞值對比）。
+    """
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return int(default)
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        print(f"⚠️ [{tag}] {name}={raw!r} 唔係整數 — 用預設 {default}")
+        return int(default)
+    if not lo <= val <= hi:
+        print(f"⚠️ [{tag}] {name}={raw!r} 超出 {lo}..{hi} — 用預設 {default}")
+        return int(default)
     return val
 
 
@@ -260,11 +287,11 @@ def exit_fields(tp2_price, tp2_label, tp3_trail_legacy, rr1=None):
     嗰句講「利潤達 TRAIL_PROFIT_ATR 先 arm」，hybrid 唔係咁。
     """
     if MOMENTUM_HOLD_EXIT and HYBRID_EXIT:
-        tp2 = f"${tp2_price:.0f} ({tp2_label}, 止賺 1/3)"
+        tp2 = f"${price_text(tp2_price)} ({tp2_label}, 止賺 1/3)"
         tp3 = (f"TP1 後 SL→BE + {MOM_HOLD_TRAIL_ATR:g}×ATR 移動止損 (由 TP1 起 arm)；"
                f"TP2 後尾倉 1/3 繼續跟勢")
         if rr1 is not None:
-            plan = (f"TP1 (+{rr1:.1f}R) 後 SL→BE; 餘下 2/3: 1/3 到 TP2, "
+            plan = (f"TP1 (+{rr_text(rr1)}R 毛) 後 SL→BE; 餘下 2/3: 1/3 到 TP2, "
                     f"1/3 跟 {MOM_HOLD_TRAIL_ATR:g} ATR 移動止損 "
                     f"(前輩式放飛: 平均贏$126/輸$27)")
         else:
@@ -272,12 +299,12 @@ def exit_fields(tp2_price, tp2_label, tp3_trail_legacy, rr1=None):
                     f"1/3 跟 {MOM_HOLD_TRAIL_ATR:g} ATR 移動止損")
         return tp2, tp3, plan
     if MOMENTUM_HOLD_EXIT:
-        tp2 = (f"${tp2_price:.0f} ({tp2_label})"
+        tp2 = (f"${price_text(tp2_price)} ({tp2_label})"
                f" — ⚠️ 停用 (momentum-hold，TP1 後唔會 fire)")
         tp3 = (f"TP1 後餘下 2/3 跟 {MOM_HOLD_TRAIL_ATR:g}×ATR 移動止損跟勢"
                f" (無固定目標，唔會止賺)")
         if rr1 is not None:
-            plan = (f"TP1 (+{rr1:.1f}R) 後 SL→BE; 餘下 2/3 無固定TP, "
+            plan = (f"TP1 (+{rr_text(rr1)}R 毛) 後 SL→BE; 餘下 2/3 無固定TP, "
                     f"{MOM_HOLD_TRAIL_ATR:g} ATR trailing 跟勢 "
                     f"(前輩式放飛: 平均贏$126/輸$27)")
         else:
@@ -285,7 +312,7 @@ def exit_fields(tp2_price, tp2_label, tp3_trail_legacy, rr1=None):
                     f"{MOM_HOLD_TRAIL_ATR:g} ATR trailing 跟勢")
         return tp2, tp3, plan
 
-    tp2 = f"${tp2_price:.0f} ({tp2_label}, 止賺 1/3)"
+    tp2 = f"${price_text(tp2_price)} ({tp2_label}, 止賺 1/3)"
     tp3 = f"放飛 + {tp3_trail_legacy} (尾倉 1/3)"
     # ⚠️ legacy 嘅 exit_plan 原本係照抄 momentum-hold 版本（「餘下 2/3 無固定TP」），
     # 但 legacy 之下 TP2 係**有效**目標 ⇒ 嗰句係錯嘅。呢度改成準確描述，
@@ -294,7 +321,7 @@ def exit_fields(tp2_price, tp2_label, tp3_trail_legacy, rr1=None):
     # trail 距離跟 TRAIL_STOP_ATR，唔可以再寫死 1.5 —— 否則一設 env，tp3
     # （trail_stop_text）同 exit_plan 即刻互相矛盾。
     if rr1 is not None:
-        plan = (f"TP1 (+{rr1:.1f}R) 後餘下 2/3: 1/3 到 TP2, "
+        plan = (f"TP1 (+{rr_text(rr1)}R 毛) 後餘下 2/3: 1/3 到 TP2, "
                 f"1/3 跟 {TRAIL_STOP_ATR:g} ATR 移動止損 "
                 f"(前輩式放飛: 平均贏$126/輸$27)")
     else:
@@ -313,7 +340,7 @@ def rr_tp2_cell(setup):
     ⚠️ 缺 key 唔可以當 False：舊 JSON（09-28 前）冇 `rr_tp2_active`，當 False 會
     反過來印成「停用」—— 由「假目標」變「假停用」，即係事故嘅鏡像版。所以三態。
     """
-    rr = setup.get('rr_tp2')
+    rr = rr_text(setup.get('rr_tp2'))
     active = setup.get('rr_tp2_active')
     if active is True:
         return f"{rr}:1"
@@ -421,6 +448,26 @@ def _last_valid_float(series, label):
     if s.empty:
         raise SystemExit(f"Error: {label} has no valid values (all NaN).")
     return float(s.iloc[-1])
+
+
+def _bar_start_utc(stamp, source):
+    """Normalize market clocks before comparing a bar with the report clock."""
+    if stamp is None or pd.isna(stamp):
+        return None
+    dt = pd.Timestamp(stamp).to_pydatetime()
+    # tvDatafeed uses datetime.fromtimestamp (local time). For a naive TV
+    # timestamp astimezone uses the host's offset at that instant, including DST.
+    if dt.tzinfo is None and not (source or '').startswith('TradingView'):
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _price_bar_time(df_m30, source):
+    """UTC open time of the M30 bar that supplied `price`, not the file write time."""
+    dt = _bar_start_utc(df_m30['Close'].last_valid_index(), source)
+    if dt is None:
+        return None
+    return dt.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 def _normalize_tv_ohlc(df):
@@ -2141,17 +2188,17 @@ def analyze_m5_entry_timing(df_m5, patterns, points, current_price, atr):
 
 _REBOUND_EMPTY = {
     'signal': False, 'reason': 'M15 數據不足', 'bar_time': None, 'entry': None,
-    'sma10': None, 'prev_high3': None,
+    'bar_time_utc': None, 'sma10': None, 'prev_high3': None,
 }
 
 
-def detect_rebound_signal(df_m15):
+def detect_rebound_signal(df_m15, source=None):
     """
     S3 反彈確認信號 (2026-09-03):
     15m bar: 陽燭 + close > SMA10 + close > 前3bar最高 → 之後 10 分鐘 snapshot。
     ⚠️ 歷史回測協議曾現 look-ahead bias (entry 早於信號確認) — 修正後勝率
     ~47% ≈ baseline ~50%, 即歷史上無 edge。真實勝率由 live paper sim
-    (paper_martingale.json) 收集驗證。配合 3 級馬丁 (0.01→0.04) 模擬。
+    (paper_martingale.json) 收集驗證。新紙倉預設固定 0.01 lot。
     純資訊 + paper_trade 模擬 — 唔影響 cron_push_eligible。
 
     2026-09-03 fix: 必須 evaluate 最後一條「已收市」15m bar — tvDatafeed 最後
@@ -2164,18 +2211,15 @@ def detect_rebound_signal(df_m15):
     high = df_m15['High'].values
     open_ = df_m15['Open'].values
 
-    # --- 只睇已收市 bar (naive index = UTC, same convention as M30/H1) ---
+    # Only a completed bar can signal. TV's naive index is local, whereas
+    # unlabelled research frames use UTC.
     try:
-        last_start = pd.Timestamp(df_m15.index[-1])
-        if last_start.tzinfo is not None:
-            last_start = last_start.tz_convert('UTC').tz_localize(None)
-        interval = pd.Timedelta(minutes=15)
-        now_ts = pd.Timestamp.now(tz='UTC').tz_localize(None)
-        if last_start + interval > now_ts:
+        last_start = _bar_start_utc(df_m15.index[-1], source)
+        if last_start + timedelta(minutes=15) > datetime.now(timezone.utc):
             bar_idx = len(df_m15) - 2      # 最後一行未收市 → 用上一條 (已收市)
         else:
             bar_idx = len(df_m15) - 1
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         bar_idx = len(df_m15) - 2          # 判斷失敗 → 保守用上一條
     if bar_idx < 5:
         return dict(_REBOUND_EMPTY)
@@ -2185,15 +2229,21 @@ def detect_rebound_signal(df_m15):
     prev_high3 = float(np.max(high[last - 3:last]))      # 前 3 支 bar 最高 (唔含評估 bar)
     bullish = close[last] > open_[last]
     signal = bool(bullish and close[last] > sma10 and close[last] > prev_high3)
-    bar_time = None
+    # Keep the original bar_time as the existing S3 dedup key, and carry a
+    # separate, unambiguous timestamp for the paper execution gate.
+    bar_time = bar_time_utc = None
     try:
         bar_time = str(df_m15.index[last])
-    except Exception:
+        start = _bar_start_utc(df_m15.index[last], source)
+        if start is not None:
+            bar_time_utc = start.strftime('%Y-%m-%dT%H:%M:%SZ')
+    except (TypeError, ValueError, OverflowError):
         pass
     return {
         'signal': signal,
         'reason': 'S3 陽燭+站上MA10+破3bar高' if signal else '未確認',
         'bar_time': bar_time,
+        'bar_time_utc': bar_time_utc,
         'entry': round(float(close[last]), 2),
         'sma10': round(sma10, 2),
         'prev_high3': round(prev_high3, 2),
@@ -2479,11 +2529,13 @@ def cron_push_eligible(setup):
     - breakout: priority ≤ 2; pullback/boundary/fib/fib0786: priority ≤ 3
     - NOT blocked by mixed spot/futures basis (see _evaluate_spot_futures_basis)
     """
-    if BASIS_CRON_BLOCKED:
+    if BASIS_CRON_BLOCKED or setup.get('entry_block_reason'):
         return False
     if not setup.get('kline_confirmed'):
         return False
     if setup.get('quality') not in ('OK', 'GOOD'):
+        return False
+    if not price_contract_ok(setup):
         return False
     if setup.get('counter_trend_severity') != 'ALIGNED':
         return False
@@ -2494,14 +2546,12 @@ def cron_push_eligible(setup):
     # 內追同一方向 = V 型反彈陷阱 (9/4 追沽 6 筆全滅 −$2,200+)
     if setup.get('post_spike_blocked'):
         return False
-    # Must have TP targets — no naked entries
-    tp1_str = str(setup.get('tp1', ''))
-    if not tp1_str or tp1_str == '0' or '$0' in tp1_str:
-        return False
-    # Must have SL — risk guard (138-sample: no-SL 51.4% win, but tail risk)
-    sl_str = str(setup.get('stop_loss', ''))
-    if not sl_str or sl_str == '0' or '$0' in sl_str:
-        return False
+    # Only legacy setups rely on labels. Numeric brackets were re-graded above.
+    if 'stop_price' not in setup:
+        for key in ('tp1', 'stop_loss'):
+            label = str(setup.get(key) or '')
+            if not label or label == '0' or '$0' in label:
+                return False
     priority = setup.get('priority', 99)
     entry_mode = setup.get('entry_mode', 'breakout')
     if entry_mode in ('pullback', 'boundary', 'fib', 'fib0786'):
@@ -2563,7 +2613,7 @@ def push_eligible(setup):
     任何「決定會被推嗎」嘅消費者（含 backtest harness）一律 call 呢個，
     唔好自己讀 `cron_push_eligible`（2026-09-24 事故正是如此）。
     """
-    cron_ok = setup.get('cron_push_eligible') is True
+    cron_ok = setup.get('cron_push_eligible') is True and price_contract_ok(setup)
     has_key = 'push_suppressed' in setup
     val = setup.get('push_suppressed')
     if cron_ok and not isinstance(val, bool):
@@ -2592,12 +2642,25 @@ def _parse_entry_price_from_setup(setup, current_price=None):
 
 
 def _limit_level_touched(side_is_sell, entry_price, current_price):
-    """Whether current price has reached a limit/proximity entry level."""
+    """A missed mill is not a fill. Compare the quote and trigger on the same grid."""
     if entry_price is None or current_price is None:
         return False
+    if not all(math.isfinite(float(v)) and float(v) > 0 for v in (entry_price, current_price)):
+        return False
+    entry, current = price_units(entry_price), price_units(current_price)
     if side_is_sell:
-        return float(current_price) >= float(entry_price)
-    return float(current_price) <= float(entry_price)
+        return current >= entry
+    return current <= entry
+
+
+def _awaiting_breakout(mode, status):
+    """'待突破' in the status means "not triggered" only for breakouts.
+
+    Limit-mode statuses use the same substring in another sense — pullback
+    "🎯 反彈入場 (待突破)" enters now and adds on the breakout; bullish fib
+    "⏳ 等待突破 0.618 Fib" — so those are decided by price touch alone.
+    """
+    return mode == 'breakout' and '待突破' in status
 
 
 def _setup_seedable(setup, current_price=None):
@@ -2607,7 +2670,7 @@ def _setup_seedable(setup, current_price=None):
     entry level is touched — never solely because the mode exists.
     """
     status = setup.get('entry_status', '')
-    if '🚫' in status or '待突破' in status:
+    if '🚫' in status or _awaiting_breakout(setup.get('entry_mode', 'breakout'), status):
         return False
     if setup.get('seedable') is not None:
         return bool(setup['seedable'])
@@ -2709,7 +2772,7 @@ _UNSET = object()   # 「caller 冇接線呢個參數」哨兵，唔可以同「
 
 def _inject_push_metadata(setups, daily_trend, h1_trend, current_price=None,
                           time_quality_override=None, points=None, atr=_UNSET,
-                          closes=_UNSET, bar_time=None):
+                          closes=_UNSET, bar_time=None, *, defer_entry_controls=False):
     """Attach counter-trend severity, recommended volume, time quality, and cron gate.
 
     time_quality_override: when set (e.g. walk-forward backtest), use this level
@@ -2718,6 +2781,8 @@ def _inject_push_metadata(setups, daily_trend, h1_trend, current_price=None,
     bar_time: the BAR being evaluated, for a replay. Without it every replayed
     bar is scored with the run hour (session_bonus + golden-hour volume became
     constants); a live run leaves it None and keeps the wall clock.
+    defer_entry_controls: the single-pick backtest sizes/vetoes its top trade
+    after ranking, so a rejection cannot silently promote a runner-up.
 
     2026-10-10 外審 follow-up: `atr` / `closes` 用 `_UNSET` 哨兵，令兩種情況
     分得開 ——
@@ -2754,13 +2819,22 @@ def _inject_push_metadata(setups, daily_trend, h1_trend, current_price=None,
         spike_unknown = (_post_spike_indeterminate(closes, atr)
                          if spike is None else None)
         spike_unwired = None
+    config_error = ""
+    try:
+        controls = EntryControls() if defer_entry_controls else EntryControls.from_env()
+    except ValueError as exc:
+        config_error = str(exc)
+        _log(f"⚠️ 新倉設定無效，暫停新信號：{config_error}")
+        controls = EntryControls()
+    metadata = controls.metadata()
+    regime = market_regime(closes)
     for s in setups:
+        s.update(regime)
         side = 'BEARISH' if 'SELL' in s.get('direction', '') else 'BULLISH'
         is_sell = side == 'BEARISH'
         severity = counter_trend_severity(side, daily_trend, h1_trend)
         vol, _ = _volume_risk_tier(severity, tq_level=tq_level)
         s['counter_trend_severity'] = severity
-        s['recommended_volume'] = vol
         s['time_quality'] = tq_level
         # 2026-09-01 regime metadata: D1+H1 both oppose side. This is exactly
         # counter_trend_severity == 'SEVERE' — which cron_push_eligible already
@@ -2768,6 +2842,7 @@ def _inject_push_metadata(setups, daily_trend, h1_trend, current_price=None,
         # never an additional push gate (no dead-code duplicate guard).
         d_trend = (daily_trend or {}).get('trend', 'NEUTRAL')
         h1_t = (h1_trend or {}).get('trend', 'NEUTRAL')
+        s['d1_trend'], s['h1_trend'] = d_trend, h1_t
         if side == 'BEARISH':
             both_opp = d_trend == 'BULLISH' and h1_t == 'BULLISH'
         else:
@@ -2837,12 +2912,37 @@ def _inject_push_metadata(setups, daily_trend, h1_trend, current_price=None,
         if s.get('entry_price') is None:
             ep = _parse_entry_price_from_setup(s, current_price)
             if ep is not None:
-                s['entry_price'] = round(ep, 2)
+                s['entry_price'] = quote_price(ep)
 
         mode = s.get('entry_mode', 'breakout')
+        stop = s.get('stop_price', s.get('stop_loss'))
+        for key in ('entry_controls', 'entry_block_reason', 'planned_loss_usd'):
+            s.pop(key, None)
+        if metadata:
+            s['entry_controls'] = metadata.copy()
+            # Missing or ambiguous directions must not default to an allowed BUY.
+            sides = [name for name in ('BUY', 'SELL') if name in s.get('direction', '')]
+            order = sides[0] if len(sides) == 1 else None
+            plan = controls.plan(order, s.get('entry_price'), stop, vol,
+                                 mode=mode, d1=d_trend, h1=h1_t,
+                                 distance=s.get('breakout_distance_atr'))
+            vol = plan.lots
+            if plan.blocked:
+                s['entry_block_reason'] = plan.blocked
+            if controls.risk_usd is not None:
+                s['planned_loss_usd'] = plan.planned_loss_usd
+                s['add_position'] = '每注須按新入場及止損價重新計算，唔沿用原手數'
+        if config_error:
+            s['entry_block_reason'] = config_error
+            vol = 0
+        s['recommended_volume'] = vol
+        # `risk_amount` is per ounce. Keep the legacy quoted risk distinct
+        # from the budgeted stop loss including both sides of slippage.
+        s['risk_usd'] = stop_risk_usd(s.get('entry_price'), stop, vol)
         status = s.get('entry_status', '')
         # triggered = fill/touch only — never default from seedable
-        if '🚫' in status or '待突破' in status:
+        waiting = _awaiting_breakout(mode, status)
+        if '🚫' in status or waiting:
             triggered = False
         elif mode == 'breakout':
             triggered = '已' in s.get('entry_trigger', '')
@@ -2851,16 +2951,19 @@ def _inject_push_metadata(setups, daily_trend, h1_trend, current_price=None,
         else:
             triggered = bool(s.get('triggered', False))
         s['triggered'] = triggered
-        s['seedable'] = triggered and '🚫' not in status and '待突破' not in status
+        s['seedable'] = triggered and '🚫' not in status and not waiting and not s.get('entry_block_reason')
 
         # Quality gate first; executable setups always eligible.
         # Limit modes with a machine entry_price may also be pushed so Hermes
-        # can place a pending order — paper_trade still requires seedable.
+        # can place a pending order — paper_trade books those as pending
+        # orders and fills them only on a later touch.
         base = cron_push_eligible(s)
         # 2026-09-08 walk-forward review (claude-fable-5-1 + Cursor 3-model):
         # limit-style entries have NO demonstrated edge — 2y walk-forward with
         # limit-fill verification shows boundary 0-15% win (both segments
-        # negative R), pullback/fib have ~0 fills.
+        # negative R). Its "pullback/fib ~0 fills" half is not market evidence:
+        # those modes could not trigger at the time (a status-text check, and
+        # a sub-1R TP1 that graded every fib setup POOR_RR).
         #
         # DESIGN (Cursor review round 2): cron_push_eligible keeps its meaning
         # "executable by paper_trade" — it stays the discipline gate, so limit
@@ -2875,8 +2978,8 @@ def _inject_push_metadata(setups, daily_trend, h1_trend, current_price=None,
             s['push_suppressed'] = True
             s['limit_mode_blocked'] = True
             s['limit_mode_note'] = (
-                '🔒 限價模式經 walk-forward 證實無 edge（boundary 真 fill 後 0-15% '
-                '勝率, pullback/fib 近乎零成交）— paper 照記錄, 唔推送; '
+                '🔒 限價模式未證實有 edge（boundary 真 fill 後 0-15% 勝率；'
+                'pullback/fib 之前觸發唔到，未有樣本）— paper 照記錄, 唔推送; '
                 '三個月後再裁決 (LIMIT_MODE_PUSH=1 可恢復)'
             )
         else:
@@ -3102,7 +3205,7 @@ def _counter_trend_note(side, daily_trend, h1_trend, prefix=''):
 # ═══════════════════════════════════════════════════════════
 
 # Broker timezone offset from UTC (hours). Override via BROKER_UTC_OFFSET_HOURS env.
-BROKER_UTC_OFFSET_HOURS = int(os.environ.get('BROKER_UTC_OFFSET_HOURS', '-3'))
+BROKER_UTC_OFFSET_HOURS = _env_int('BROKER_UTC_OFFSET_HOURS', -3, '時段', -12, 14)
 HKT_LOCAL = timezone(timedelta(hours=8))  # trade-day timezone (cron window)
 
 
@@ -3141,7 +3244,7 @@ SPIKE_WINDOW_BARS = 4          # 最近 4 條已收市 M30 bar 嘅累計變動�
 # (0.5 ATR/bar). The motivating 9/4 move was ≈9.5 ATR. 3.0 keeps the gate for
 # genuine spikes while letting normal trend-follow pushes through. Hit rate is
 # exported in JSON (`post_spike`) so the threshold can be tuned on data.
-SPIKE_ATR_MULT = float(os.environ.get('SPIKE_ATR_MULT', '3.0'))
+SPIKE_ATR_MULT = _env_float('SPIKE_ATR_MULT', 3.0, '追價閘')
 MAX_PATTERNS_PER_DIRECTION = 2  # top-N patterns per side before setup generation
 
 # Broker-local hours below (UTC + offset).
@@ -3405,18 +3508,45 @@ def pattern_add_level(pattern, side, points, trigger_level):
     return pattern.get('resistance', trigger_level)
 
 
+def _fib_targets(side, entry, risk, swing_end, tp2, tp2_label):
+    """(tp1, tp1_label, tp2, tp2_label) for a Fib retracement entry.
+
+    TP1 = the nearer of the swing end and 1R — the breakout rule in
+    `_staged_targets`. It has to be able to reach 1R: `_quality_from_rr`
+    grades on TP1 alone, so a fixed sub-1R first target (0.618R, or the 0.618
+    level seen from 0.786) makes the setup POOR_RR and never seedable.
+    TP2 is pushed beyond TP1 (to 2R) when the structure does not allow it.
+    """
+    order = _trade_order(side)
+    one_r = entry - risk if order == 'SELL' else entry + risk
+    if (one_r >= swing_end) if order == 'SELL' else (one_r <= swing_end):
+        tp1, tp1_label = one_r, '1:1 RR'
+    else:
+        tp1, tp1_label = swing_end, '跌浪最低點' if order == 'SELL' else '升浪最高點'
+    tp2_out = _enforce_tp2_beyond_tp1(tp1, tp2, entry, risk, order)
+    if tp2_out != tp2:
+        tp2_label = '2:1 RR'
+    return tp1, tp1_label, tp2_out, tp2_label
+
+
+def _rr(entry, target, risk):
+    """Reward/risk from distances; rounded so a target of exactly 1R grades OK."""
+    return round(abs(target - entry) / risk, 6) if risk > 0 else 0
+
+
 def _build_fib_fallback_setup(side, fib, entry_level, stop_level, risk, tp1, tp2, tp3_trail,
-                              daily_trend, h1_trend, atr):
+                              daily_trend, h1_trend, atr,
+                              tp1_label='0.618 RR', tp2_label='2:1 RR'):
     """Build 0.618 Fib fallback setup through shared quality/priority pipeline."""
-    rr_tp1 = abs(entry_level - tp1) / risk if side == 'BEARISH' else abs(tp1 - entry_level) / risk
-    rr_tp2 = abs(entry_level - tp2) / risk if side == 'BEARISH' else abs(tp2 - entry_level) / risk
-    quality = _quality_from_rr(rr_tp1, rr_tp2)
+    prices = SetupPrices.at(_trade_order(side), entry_level, stop_level, tp1, tp2)
+    entry_level, stop_level, tp1, tp2 = prices.entry, prices.stop, prices.tp1, prices.tp2
+    quality = _quality_from_rr(prices.rr1) if prices.eligible else 'POOR_RR'
     severity = counter_trend_severity(side, daily_trend, h1_trend)
     aligned = severity == 'ALIGNED'
 
     if side == 'BEARISH':
         swing_label = f"前頂 ${fib['swing_start']:.0f}"
-        _ef = exit_fields(tp2, '2:1 RR', tp3_trail)
+        _ef = exit_fields(tp2, tp2_label, tp3_trail)
         return {
             'direction': '🔴 SELL',
             'priority': setup_priority(side, False, daily_trend, h1_trend, quality),
@@ -3425,24 +3555,23 @@ def _build_fib_fallback_setup(side, fib, entry_level, stop_level, risk, tp1, tp2
             'quality': quality,
             'entry_mode': 'fib',
             'entry_status': _entry_status_bearish(False, aligned, quality, 'fib', severity),
-            'entry_zone': f"${entry_level:.0f} - ${entry_level + atr:.0f}",
-            'entry_trigger': f"跌破 0.618 Fib (${entry_level:.0f})",
+            'entry_zone': f"${price_text(entry_level)} - ${price_text(entry_level + atr)}",
+            'entry_trigger': f"跌破 0.618 Fib (${price_text(entry_level)})",
+            **prices.fields(),
             'add_position': '-',
-            'stop_loss': f"${stop_level:.0f}",
+            'stop_loss': f"${price_text(stop_level)}",
             'stop_rationale': f"{swing_label} + 1 ATR",
-            'tp1': f"${tp1:.0f} (0.618 RR, 止賺 1/3)",
+            'tp1': f"${price_text(tp1)} ({tp1_label}, 止賺 1/3)",
             'tp2': _ef[0], 'tp2_active': tp2_is_active(),
             'tp3': _ef[1],
             'exit_plan': _ef[2],
-            'risk_amount': round(risk, 1),
-            'rr_tp1': round(rr_tp1, 1),
-            'rr_tp2': round(rr_tp2, 1), 'rr_tp2_active': tp2_is_active(),
+            'rr_tp2': prices.rr2, 'rr_tp2_active': tp2_is_active(),
             'daily_alignment': daily_alignment_str(side, daily_trend, h1_trend),
             'note': '' if aligned else _counter_trend_note(side, daily_trend, h1_trend, prefix='Fib'),
         }
 
     swing_label = f"前底 ${fib['swing_start']:.0f}"
-    _ef = exit_fields(tp2, '2:1 RR', tp3_trail)
+    _ef = exit_fields(tp2, tp2_label, tp3_trail)
     return {
         'direction': '🟢 BUY',
         'priority': setup_priority(side, False, daily_trend, h1_trend, quality),
@@ -3451,36 +3580,39 @@ def _build_fib_fallback_setup(side, fib, entry_level, stop_level, risk, tp1, tp2
         'quality': quality,
         'entry_mode': 'fib',
         'entry_status': _entry_status_bullish(False, aligned, quality, 'fib', severity),
-        'entry_zone': f"${entry_level - atr:.0f} - ${entry_level:.0f}",
-        'entry_trigger': f"突破 0.618 Fib (${entry_level:.0f})",
+        'entry_zone': f"${price_text(entry_level - atr)} - ${price_text(entry_level)}",
+        'entry_trigger': f"突破 0.618 Fib (${price_text(entry_level)})",
+        **prices.fields(),
         'add_position': '-',
-        'stop_loss': f"${stop_level:.0f}",
+        'stop_loss': f"${price_text(stop_level)}",
         'stop_rationale': f"{swing_label} - 1 ATR",
-        'tp1': f"${tp1:.0f} (0.618 RR, 止賺 1/3)",
+        'tp1': f"${price_text(tp1)} ({tp1_label}, 止賺 1/3)",
         'tp2': _ef[0], 'tp2_active': tp2_is_active(),
         'tp3': _ef[1],
         'exit_plan': _ef[2],
-        'risk_amount': round(risk, 1),
-        'rr_tp1': round(rr_tp1, 1),
-        'rr_tp2': round(rr_tp2, 1), 'rr_tp2_active': tp2_is_active(),
+        'rr_tp2': prices.rr2, 'rr_tp2_active': tp2_is_active(),
         'daily_alignment': daily_alignment_str(side, daily_trend, h1_trend),
         'note': '' if aligned else _counter_trend_note(side, daily_trend, h1_trend, prefix='Fib'),
     }
 
 
 def _build_fib_0786_setup(side, fib, entry_level, stop_level, risk, tp1, tp2, tp3_trail,
-                          daily_trend, h1_trend, atr, current_price=None):
+                          daily_trend, h1_trend, atr, current_price=None,
+                          tp1_label='0.618 Fib 位', tp2_label=None):
     """Build 0.786 deep retracement setup — derived from HK stock Fib 0.786 playbook.
 
     Strategy: When price retraces deeply to 0.786 Fib level (deep wash-out),
     enter with:
       SL  = swing extreme (回調浪最低/高點) + buffer
-      TP1 = 0.618 Fib level (跌浪中的 0.618 位置)
+      TP1 = 1R, or the swing end if nearer (`_fib_targets`; the playbook's
+            0.618 level sits < 0.8R away, which grades POOR_RR)
       TP2 = swing high/low (升/跌浪的最高/低點)
     """
-    rr_tp1 = abs(tp1 - entry_level) / risk if risk > 0 else 0
-    rr_tp2 = abs(tp2 - entry_level) / risk if risk > 0 else 0
-    quality = _quality_from_rr(rr_tp1, rr_tp2)
+    if tp2_label is None:
+        tp2_label = '跌浪最低點' if side == 'BEARISH' else '升浪最高點'
+    prices = SetupPrices.at(_trade_order(side), entry_level, stop_level, tp1, tp2)
+    entry_level, stop_level, tp1, tp2 = prices.entry, prices.stop, prices.tp1, prices.tp2
+    quality = _quality_from_rr(prices.rr1) if prices.eligible else 'POOR_RR'
     severity = counter_trend_severity(side, daily_trend, h1_trend)
     aligned = severity == 'ALIGNED'
 
@@ -3492,13 +3624,7 @@ def _build_fib_0786_setup(side, fib, entry_level, stop_level, risk, tp1, tp2, tp
         current_price is not None
         and abs(current_price - entry_level) <= atr
     )
-    touched = (
-        current_price is not None
-        and (
-            current_price >= entry_level if side == 'BEARISH'
-            else current_price <= entry_level
-        )
-    )
+    touched = _limit_level_touched(side == 'BEARISH', entry_level, current_price)
     # 2026-10-19 fix: 止損已被穿越就唔算 seedable。
     # `paper_trade.seed_trades` 有「current price crossed stop」守衛會兜住，所以
     # 唔會直接開死單；但 analyzer 照報 seedable=True /「📍 已觸及 (可入場)」嘅後果係：
@@ -3524,7 +3650,7 @@ def _build_fib_0786_setup(side, fib, entry_level, stop_level, risk, tp1, tp2, tp
             entry_status = '⏳ 接近 0.786 Fib (待觸及)'
         else:
             entry_status = _entry_status_bearish(False, aligned, quality, 'fib0786', severity)
-        _ef = exit_fields(tp2, '跌浪最低點', tp3_trail)
+        _ef = exit_fields(tp2, tp2_label, tp3_trail)
         return {
             'direction': '🔴 SELL',
             'priority': setup_priority(side, False, daily_trend, h1_trend, quality),
@@ -3533,21 +3659,19 @@ def _build_fib_0786_setup(side, fib, entry_level, stop_level, risk, tp1, tp2, tp
             'quality': quality,
             'entry_mode': 'fib0786',
             'entry_status': entry_status,
-            'entry_zone': f"${entry_level:.0f} - ${entry_level + atr:.0f}",
-            'entry_trigger': f"觸及 0.786 Fib (${entry_level:.0f}) 並收市確認回落",
-            'entry_price': round(entry_level, 2),
+            'entry_zone': f"${price_text(entry_level)} - ${price_text(entry_level + atr)}",
+            'entry_trigger': f"觸及 0.786 Fib (${price_text(entry_level)}) 並收市確認回落",
+            **prices.fields(),
             'seedable': seedable,
             'triggered': triggered,
             'add_position': '-',
-            'stop_loss': f"${stop_level:.0f}",
+            'stop_loss': f"${price_text(stop_level)}",
             'stop_rationale': f"前頂 ${fib['swing_start']:.0f} (回調浪最高點) + 1 ATR",
-            'tp1': f"${tp1:.0f} (0.618 Fib 位, 止賺 1/3)",
+            'tp1': f"${price_text(tp1)} ({tp1_label}, 止賺 1/3)",
             'tp2': _ef[0], 'tp2_active': tp2_is_active(),
             'tp3': _ef[1],
             'exit_plan': _ef[2],
-            'risk_amount': round(risk, 1),
-            'rr_tp1': round(rr_tp1, 1),
-            'rr_tp2': round(rr_tp2, 1), 'rr_tp2_active': tp2_is_active(),
+            'rr_tp2': prices.rr2, 'rr_tp2_active': tp2_is_active(),
             'daily_alignment': daily_alignment_str(side, daily_trend, h1_trend),
             'note': '0.786 深度回調 — 實驗性（港股 playbook；未經 XAUUSD 138-sample 驗證）' if aligned else _counter_trend_note(side, daily_trend, h1_trend, prefix='0.786 Fib'),
         }
@@ -3559,7 +3683,7 @@ def _build_fib_0786_setup(side, fib, entry_level, stop_level, risk, tp1, tp2, tp
         entry_status = '⏳ 接近 0.786 Fib (待觸及)'
     else:
         entry_status = _entry_status_bullish(False, aligned, quality, 'fib0786', severity)
-    _ef = exit_fields(tp2, '升浪最高點', tp3_trail)
+    _ef = exit_fields(tp2, tp2_label, tp3_trail)
     return {
         'direction': '🟢 BUY',
         'priority': setup_priority(side, False, daily_trend, h1_trend, quality),
@@ -3568,21 +3692,19 @@ def _build_fib_0786_setup(side, fib, entry_level, stop_level, risk, tp1, tp2, tp
         'quality': quality,
         'entry_mode': 'fib0786',
         'entry_status': entry_status,
-        'entry_zone': f"${entry_level - atr:.0f} - ${entry_level:.0f}",
-        'entry_trigger': f"觸及 0.786 Fib (${entry_level:.0f}) 並收市確認企穩",
-        'entry_price': round(entry_level, 2),
+        'entry_zone': f"${price_text(entry_level - atr)} - ${price_text(entry_level)}",
+        'entry_trigger': f"觸及 0.786 Fib (${price_text(entry_level)}) 並收市確認企穩",
+        **prices.fields(),
         'seedable': seedable,
         'triggered': triggered,
         'add_position': '-',
-        'stop_loss': f"${stop_level:.0f}",
+        'stop_loss': f"${price_text(stop_level)}",
         'stop_rationale': f"前底 ${fib['swing_start']:.0f} (回調浪最低點) - 1 ATR",
-        'tp1': f"${tp1:.0f} (0.618 Fib 位, 止賺 1/3)",
+        'tp1': f"${price_text(tp1)} ({tp1_label}, 止賺 1/3)",
         'tp2': _ef[0], 'tp2_active': tp2_is_active(),
         'tp3': _ef[1],
         'exit_plan': _ef[2],
-        'risk_amount': round(risk, 1),
-        'rr_tp1': round(rr_tp1, 1),
-        'rr_tp2': round(rr_tp2, 1), 'rr_tp2_active': tp2_is_active(),
+        'rr_tp2': prices.rr2, 'rr_tp2_active': tp2_is_active(),
         'daily_alignment': daily_alignment_str(side, daily_trend, h1_trend),
         'note': '0.786 深度回調 — 實驗性（港股 playbook；未經 XAUUSD 138-sample 驗證）' if aligned else _counter_trend_note(side, daily_trend, h1_trend, prefix='0.786 Fib'),
     }
@@ -3675,7 +3797,7 @@ def _quality_from_rr(rr_tp1, rr_tp2=None):
 
     ≥2.0 → GOOD, ≥1.0 → OK, <1.0 → POOR_RR (threshold 1.0 since Jul 2026)."""
     rr = rr_tp1
-    if rr < 1.0:
+    if not math.isfinite(rr) or rr < 1.0:
         return 'POOR_RR'
     if rr >= 2.0:
         return 'GOOD'
@@ -3700,19 +3822,28 @@ def _max_boundary_risk(atr, current_price):
     return max(atr * 6, current_price * 0.02)
 
 
+# Must stay >= paper_trade.SL_MIN_ATR_MULT: paper's SL floor rejects any fill
+# whose stop is closer than that, which at 0.5 ATR was every boundary fill.
+BOUNDARY_STOP_ATR = 0.8
+
+
 def _boundary_entry_sl(pattern, direction, atr, current_price):
-    """SL for boundary entry: just outside the pattern boundary + 0.5 ATR.
+    """SL for boundary entry: BOUNDARY_STOP_ATR beyond the pattern boundary.
     Not relative to current price — this is a limit order; SL is based on where
-    you'll be filled at the boundary, not where the market is now."""
+    you'll be filled at the boundary, not where the market is now.
+
+    Round outward against both the original ATR and the 2-dp report ATR.
+    One extra mill protects an exact-boundary floating-point comparison."""
+    distance = math.ceil(max(atr, round(atr, 2)) * BOUNDARY_STOP_ATR * PRICE_SCALE) + 1
     if direction == 'SELL':
         top = pattern.get('top_price') or pattern.get('resistance')
         if top:
-            return top + atr * 0.5
+            return (price_units(top) + distance) / PRICE_SCALE
         return current_price + atr * 2
     else:
         bottom = pattern.get('bottom_price') or pattern.get('support')
         if bottom:
-            return bottom - atr * 0.5
+            return (price_units(bottom) - distance) / PRICE_SCALE
         return current_price - atr * 2
 
 
@@ -3741,7 +3872,7 @@ def _tp_method_label(pattern, tp_value, fib_tp, rr_tp, tp2_fib_tp=None, tp2_rr_t
         ch_tgt = pattern.get('target')
         if ch_tgt is not None and abs(tp_value - ch_tgt) < 1.0:
             return '通道量度目標'
-    if abs(tp_value - rr_tp) < 0.01:
+    if tp_value == rr_tp:
         return '1:1 RR'
     if abs(tp_value - fib_tp) < 0.01:
         return '0.618 Fib ext'
@@ -3944,7 +4075,7 @@ def _staged_targets(pattern, entry, risk, order):
         tp2_rr = entry + risk * 2
     tp2, tp2_fib = _compute_tp2(pattern, entry, risk, order, fib_ext)
     tp2 = _enforce_tp2_beyond_tp1(tp1, tp2, entry, risk, order)
-    rr1 = abs(entry - tp1) / risk
+    rr1 = 1.0 if tp1 == rr_tp else abs(entry - tp1) / risk
     rr2 = abs(entry - tp2) / risk
     return {
         'fib_tp': fib_tp, 'fib_ext': fib_ext, 'rr_tp': rr_tp,
@@ -3956,11 +4087,15 @@ def _staged_targets(pattern, entry, risk, order):
 
 def _make_setup(side, pattern, daily_trend, h1_trend, tp3_trail, *,
                 already_broken, quality, entry_mode, entry_zone, entry_trigger,
-                add_position, stop_loss, stop_rationale, targets, risk,
-                entry_price=None, seedable=None, triggered=None, note=None,
+                add_position, stop_loss, stop_rationale, targets, entry_price,
+                seedable=None, triggered=None, note=None,
                 priority_broken=None):
     """Shared setup dict for boundary / breakout / pullback emitters."""
     order = _trade_order(side)
+    prices = SetupPrices.at(order, entry_price, stop_loss, targets['tp1'], targets['tp2'])
+    # Never promote an unconfirmed or already rejected pattern via rounding.
+    if quality in ('OK', 'GOOD'):
+        quality = _quality_from_rr(prices.rr1) if prices.eligible else 'POOR_RR'
     severity = counter_trend_severity(side, daily_trend, h1_trend)
     aligned = severity == 'ALIGNED'
     status_fn = _entry_status_bearish if side == 'BEARISH' else _entry_status_bullish
@@ -3968,10 +4103,13 @@ def _make_setup(side, pattern, daily_trend, h1_trend, tp3_trail, *,
     if note is None:
         note = '' if aligned else _counter_trend_note(side, daily_trend, h1_trend)
     _ef = exit_fields(
-        targets['tp2'],
+        prices.tp2,
         _tp_method_label(pattern, targets['tp2'], targets['fib_tp'], targets['rr_tp'],
                          targets['tp2_fib'], targets['tp2_rr']),
-        tp3_trail, rr1=targets['rr1'])
+        tp3_trail, rr1=prices.rr1)
+    tp1_method = _tp_method_label(pattern, targets['tp1'], targets['fib_tp'], targets['rr_tp'])
+    if tp1_method == '1:1 RR' and prices.rr1 != 1:
+        tp1_method = '原 1R 目標'
     rec = {
         'direction': '🔴 SELL' if order == 'SELL' else '🟢 BUY',
         'priority': setup_priority(side, broken_for_priority, daily_trend, h1_trend, quality),
@@ -3983,20 +4121,17 @@ def _make_setup(side, pattern, daily_trend, h1_trend, tp3_trail, *,
         'entry_zone': entry_zone,
         'entry_trigger': entry_trigger,
         'add_position': add_position,
-        'stop_loss': f"${stop_loss:.0f}",
+        **prices.fields(),
+        'stop_loss': f"${price_text(prices.stop)}",
         'stop_rationale': stop_rationale,
-        'tp1': f"${targets['tp1']:.0f} ({_tp_method_label(pattern, targets['tp1'], targets['fib_tp'], targets['rr_tp'])}, 止賺 1/3)",
+        'tp1': f"${price_text(prices.tp1)} ({tp1_method}, 止賺 1/3)",
         'tp2': _ef[0], 'tp2_active': tp2_is_active(),
         'tp3': _ef[1],
         'exit_plan': _ef[2],
-        'risk_amount': round(risk, 1),
-        'rr_tp1': round(targets['rr1'], 1),
-        'rr_tp2': round(targets['rr2'], 1), 'rr_tp2_active': tp2_is_active(),
+        'rr_tp2': prices.rr2, 'rr_tp2_active': tp2_is_active(),
         'daily_alignment': daily_alignment_str(side, daily_trend, h1_trend),
         'note': note,
     }
-    if entry_price is not None:
-        rec['entry_price'] = round(entry_price, 2)
     if seedable is not None:
         rec['seedable'] = seedable
     if triggered is not None:
@@ -4037,20 +4172,21 @@ def _emit_boundary(side, pattern, current_price, atr, daily_trend, h1_trend,
         return None
     targets = _staged_targets(pattern, bd_entry, bd_risk, order)
     ptype = pattern.get('type', '')
+    buf = f"{BOUNDARY_STOP_ATR:g} ATR"
     if 'Double' in ptype:
         bd_sl_rationale = (
-            f"雙頂頂部 ${bd_entry:.0f} + 0.5 ATR" if order == 'SELL'
-            else f"雙底底部 ${bd_entry:.0f} - 0.5 ATR"
+            f"雙頂頂部 ${bd_entry:.0f} + {buf}" if order == 'SELL'
+            else f"雙底底部 ${bd_entry:.0f} - {buf}"
         )
     elif 'Wedge' in ptype:
         bd_sl_rationale = (
-            f"楔形阻力 ${bd_entry:.0f} + 0.5 ATR" if order == 'SELL'
-            else f"楔形支持 ${bd_entry:.0f} - 0.5 ATR"
+            f"楔形阻力 ${bd_entry:.0f} + {buf}" if order == 'SELL'
+            else f"楔形支持 ${bd_entry:.0f} - {buf}"
         )
     else:
         bd_sl_rationale = (
-            f"形態邊界 ${bd_entry:.0f} + 0.5 ATR" if order == 'SELL'
-            else f"形態邊界 ${bd_entry:.0f} - 0.5 ATR"
+            f"形態邊界 ${bd_entry:.0f} + {buf}" if order == 'SELL'
+            else f"形態邊界 ${bd_entry:.0f} - {buf}"
         )
     add_default = (bd_entry - bd_risk) if order == 'SELL' else (bd_entry + bd_risk)
     add_level = pattern.get('neckline', add_default)
@@ -4078,16 +4214,15 @@ def _emit_boundary(side, pattern, current_price, atr, daily_trend, h1_trend,
         already_broken=False,
         quality=targets['quality'],
         entry_mode='boundary',
-        entry_zone=f"${bd_entry - atr * 0.3:.0f} - ${bd_entry + atr * 0.3:.0f}",
+        entry_zone=f"${price_text(bd_entry - atr * 0.3)} - ${price_text(bd_entry + atr * 0.3)}",
         entry_trigger=(
-            f"限價沽出 @ ${bd_entry:.0f}（形態邊界入場）" if order == 'SELL'
-            else f"限價買入 @ ${bd_entry:.0f}（形態邊界入場）"
+            f"限價沽出 @ ${price_text(bd_entry)}（形態邊界入場）" if order == 'SELL'
+            else f"限價買入 @ ${price_text(bd_entry)}（形態邊界入場）"
         ),
         add_position=add_position,
         stop_loss=bd_stop,
         stop_rationale=bd_sl_rationale,
         targets=targets,
-        risk=bd_risk,
         entry_price=bd_entry,
         seedable=False,
         triggered=False,
@@ -4169,16 +4304,16 @@ def _emit_breakout(side, pattern, current_price, atr, daily_trend, h1_trend,
             entry_low = trigger_level - atr * 0.5
             entry_high = trigger_level
         entry_trigger = (
-            f"跌穿 ${trigger_level:.0f} 入場" if not already_broken
-            else f"已跌穿 ${trigger_level:.0f}，現價 ${current_price:.0f} 入場"
+            f"跌穿 ${price_text(trigger_level)} 入場" if not already_broken
+            else f"已跌穿 ${price_text(trigger_level)}，現價 ${price_text(current_price)} 入場"
         )
         add_verb = '跌穿'
     else:
         entry_low = trigger_level
         entry_high = trigger_level + atr * 0.5
         entry_trigger = (
-            f"突破 ${trigger_level:.0f}" if not already_broken
-            else f"已突破 ${trigger_level:.0f}"
+            f"突破 ${price_text(trigger_level)}" if not already_broken
+            else f"已突破 ${price_text(trigger_level)}，現價 ${price_text(current_price)} 入場"
         )
         add_verb = '突破'
 
@@ -4192,21 +4327,32 @@ def _emit_breakout(side, pattern, current_price, atr, daily_trend, h1_trend,
     if quality in ('OK', 'GOOD') and already_broken and not _pattern_breakout_confirmed(pattern):
         quality = 'UNCONFIRMED'
     add_level = pattern_add_level(pattern, order, points, trigger_level)
-    return _make_setup(
+    setup = _make_setup(
         side, pattern, daily_trend, h1_trend, tp3_trail,
         already_broken=already_broken,
         quality=quality,
         entry_mode='breakout',
-        entry_zone=f"${entry_low:.0f} - ${entry_high:.0f}",
+        entry_zone=f"${price_text(entry_low)} - ${price_text(entry_high)}",
         entry_trigger=entry_trigger,
-        add_position=f"{add_verb} ${add_level:.0f} 加注 {add_vol}",
+        add_position=f"{add_verb} ${price_text(add_level)} 加注 {add_vol}",
         stop_loss=stop_level,
         stop_rationale=_breakout_stop_rationale(
             order, pattern, atr, stop_swing, has_struct, capped,
         ),
         targets=targets,
-        risk=risk,
-    ), add_level
+        entry_price=actual_entry,
+    )
+    # Signed extension beyond the structural break, not the rounded display
+    # price or a slipped execution price. Negative means price has pulled back.
+    distance = current_price - trigger_level if order == 'BUY' else trigger_level - current_price
+    setup['breakout_level'] = float(trigger_level)
+    setup['breakout_distance_atr'] = float(distance / atr) if already_broken and atr > 0 else None
+    if already_broken:
+        # Research reference, not a take-profit. A late quote must not move the
+        # projected swing another dollar further away for every dollar chased.
+        projection, _ = _compute_tp1(pattern, float(trigger_level), risk, order)
+        setup['structure_target'] = quote_price(projection)
+    return setup, add_level
 
 
 def _emit_pullback(side, pattern, current_price, atr, daily_trend, h1_trend,
@@ -4281,13 +4427,13 @@ def _emit_pullback(side, pattern, current_price, atr, daily_trend, h1_trend,
         already_broken=False,
         quality=targets['quality'],
         entry_mode='pullback',
-        entry_zone=f"${pb_entry - atr * 0.3:.0f} - ${pb_entry + atr * 0.3:.0f}",
-        entry_trigger=f"旗面反彈入場 @ ${pb_entry:.0f}",
+        entry_zone=f"${price_text(pb_entry - atr * 0.3)} - ${price_text(pb_entry + atr * 0.3)}",
+        entry_trigger=f"旗面反彈入場 @ ${price_text(pb_entry)}",
+        entry_price=pb_entry,
         add_position=add_position,
         stop_loss=pb_stop,
         stop_rationale=pb_stop_rationale,
         targets=targets,
-        risk=pb_risk,
         note=note,
         priority_broken=False,
     )
@@ -4426,22 +4572,26 @@ def generate_trade_setups(df_m30, patterns, points, daily_trend, current_price, 
                     stop_level = fib_start['price'] + atr
                     risk = stop_level - entry_level
                     if risk > 0:
-                        tp1 = entry_level - risk * 0.618
-                        tp2 = entry_level - risk * 2
+                        tp1, tp1_label, tp2, tp2_label = _fib_targets(
+                            'BEARISH', entry_level, risk, fib['swing_end'],
+                            entry_level - risk * 2, '2:1 RR')
                         setups.append(_build_fib_fallback_setup(
                             'BEARISH', fib, entry_level, stop_level, risk, tp1, tp2, tp3_trail,
                             daily_trend, h1_trend, atr,
+                            tp1_label=tp1_label, tp2_label=tp2_label,
                         ))
                 else:
                     entry_level = fib['0.618']
                     stop_level = fib_start['price'] - atr
                     risk = entry_level - stop_level
                     if risk > 0:
-                        tp1 = entry_level + risk * 0.618
-                        tp2 = entry_level + risk * 2
+                        tp1, tp1_label, tp2, tp2_label = _fib_targets(
+                            'BULLISH', entry_level, risk, fib['swing_end'],
+                            entry_level + risk * 2, '2:1 RR')
                         setups.append(_build_fib_fallback_setup(
                             'BULLISH', fib, entry_level, stop_level, risk, tp1, tp2, tp3_trail,
                             daily_trend, h1_trend, atr,
+                            tp1_label=tp1_label, tp2_label=tp2_label,
                         ))
 
         # 0.786 is evaluated even when another pattern setup exists.
@@ -4450,23 +4600,29 @@ def generate_trade_setups(df_m30, patterns, points, daily_trend, current_price, 
                 entry_0786 = fib['0.786']
                 stop_0786 = fib_start['price'] + atr
                 risk_0786 = stop_0786 - entry_0786
-                tp1_0786, tp2_0786 = fib['0.618'], fib['swing_end']
-                if risk_0786 > 0 and tp2_0786 < tp1_0786 < entry_0786 < stop_0786:
+                if risk_0786 > 0 and fib['swing_end'] < fib['0.618'] < entry_0786 < stop_0786:
+                    tp1_0786, tp1_label, tp2_0786, tp2_label = _fib_targets(
+                        'BEARISH', entry_0786, risk_0786, fib['swing_end'],
+                        fib['swing_end'], '跌浪最低點')
                     setups.append(_build_fib_0786_setup(
                         'BEARISH', fib, entry_0786, stop_0786, risk_0786,
                         tp1_0786, tp2_0786, tp3_trail, daily_trend, h1_trend, atr,
                         current_price=current_price,
+                        tp1_label=tp1_label, tp2_label=tp2_label,
                     ))
             else:
                 entry_0786 = fib['0.786']
                 stop_0786 = fib_start['price'] - atr
                 risk_0786 = entry_0786 - stop_0786
-                tp1_0786, tp2_0786 = fib['0.618'], fib['swing_end']
-                if risk_0786 > 0 and stop_0786 < entry_0786 < tp1_0786 < tp2_0786:
+                if risk_0786 > 0 and stop_0786 < entry_0786 < fib['0.618'] < fib['swing_end']:
+                    tp1_0786, tp1_label, tp2_0786, tp2_label = _fib_targets(
+                        'BULLISH', entry_0786, risk_0786, fib['swing_end'],
+                        fib['swing_end'], '升浪最高點')
                     setups.append(_build_fib_0786_setup(
                         'BULLISH', fib, entry_0786, stop_0786, risk_0786,
                         tp1_0786, tp2_0786, tp3_trail, daily_trend, h1_trend, atr,
                         current_price=current_price,
+                        tp1_label=tp1_label, tp2_label=tp2_label,
                     ))
 
     setups.sort(key=lambda s: (s['priority'], -s.get('rr_tp1', 0)))
@@ -4560,7 +4716,7 @@ def generate_report(df_m30, df_h1, df_day, patterns, points, setups, daily_trend
     candle_m30 = candle_m30 or []
     candle_day = candle_day or []
 
-    current = float(df_m30['Close'].iloc[-1])
+    current = _last_valid_float(df_m30['Close'], 'M30 Close')
     today = report_date or datetime.now(HKT_LOCAL).strftime('%Y-%m-%d')
     
     # Indicators
@@ -4651,6 +4807,7 @@ def generate_report(df_m30, df_h1, df_day, patterns, points, setups, daily_trend
 | 質素 | {_quality_report_label(s.get('quality', '?'))} |
 | 日線配合 | {s['daily_alignment']} |
 | 觸發狀態 | **{s['entry_status']}** |
+| 入場報價 | ${price_text(s['entry_price'])} |
 | 入場區間 | {s['entry_zone']} |
 | 入場觸發 | {s['entry_trigger']} |
 | 加注位 | {s['add_position']} |
@@ -4659,8 +4816,8 @@ def generate_report(df_m30, df_h1, df_day, patterns, points, setups, daily_trend
 | 🎯 TP1 (1/3) | {s['tp1']} |
 | {tp2_lab} | {s['tp2']} |
 | {tp3_lab} | {s['tp3']} |
-| 風險金額 | ${s['risk_amount']:.0f} |
-| R:R TP1 | {s['rr_tp1']}:1 |
+| 預計止損風險 | {setup_risk_text(s)} |
+| R:R TP1 | {setup_rr_text(s)} |
 | R:R TP2 | {rr_tp2_cell(s)} |
 {zone_row}
 {note}
@@ -4704,7 +4861,7 @@ def generate_report(df_m30, df_h1, df_day, patterns, points, setups, daily_trend
     rebound_text = ""
     if rebound and rebound.get('signal'):
         rebound_text = f"""
-## 🎯 五-C、反彈確認 (S3 馬丁前置信號)
+## 🎯 五-C、反彈確認 (S3 紙倉信號)
 
 | 項目 | 數值 |
 |------|------|
@@ -4715,10 +4872,10 @@ def generate_report(df_m30, df_h1, df_day, patterns, points, setups, daily_trend
 
 > ⚠️ 歷史回測曾現 look-ahead bias（entry 早於信號確認）— 修正後勝率 ~47% ≈ baseline，
 > 歷史上無 edge。呢個信號而家處於 **live paper sim 驗證階段**（paper_martingale.json
-> 收集真實勝率，幾星期後覆核）。配合 3 級馬丁 0.01→0.04 模擬。**唔影響推送 gate。**
+> 收集成交）。新紙倉預設固定 0.01 lot，實際手數以紙倉記錄為準。**唔影響推送 gate。**
 """
     else:
-        rebound_text = "\n## 🎯 五-C、反彈確認 (S3 馬丁前置信號)\n\n⏳ 未確認 — 等陽燭 + 站上 SMA10 + 突破前 3 bar 高\n"
+        rebound_text = "\n## 🎯 五-C、反彈確認 (S3 紙倉信號)\n\n⏳ 未確認 — 等陽燭 + 站上 SMA10 + 突破前 3 bar 高\n"
 
     # --- M15 entry timing section ---
     m15_text = ""
@@ -4771,8 +4928,12 @@ def generate_report(df_m30, df_h1, df_day, patterns, points, setups, daily_trend
     sr_high_text = "\n".join([f"| R{i+1} | **${h}** | Swing High |" for i, h in enumerate(sr_highs)]) if sr_highs else "| - | 無 | - |"
     sr_low_text = "\n".join([f"| S{i+1} | **${l}** | Swing Low |" for i, l in enumerate(sr_lows)]) if sr_lows else "| - | 無 | - |"
     
-    # Risk summary
-    avg_risk = np.mean([s['risk_amount'] for s in setups]) if setups else atr_m30 * 2
+    allowed = [s for s in setups if not s.get('entry_block_reason')]
+    budgeted = any('planned_loss_usd' in s for s in setups)
+    risk_key = 'planned_loss_usd' if budgeted else 'risk_usd'
+    risk_note = '含雙邊滑點，跳空可超額' if budgeted else '按建議手數，未計滑點及跳空'
+    risks = [s[risk_key] for s in allowed if s.get(risk_key) is not None]
+    avg_risk = f"US${np.mean(risks):.2f}" if risks else "—"
     
     _exit_copy = static_exit_copy(atr_m30)
     trail_rule = _exit_copy["trail_rule"]
@@ -4852,8 +5013,8 @@ def generate_report(df_m30, df_h1, df_day, patterns, points, setups, daily_trend
 
     # Priority setup — top of report
     priority_text = ""
-    if setups:
-        best = setups[0]  # sorted by priority asc, then R:R desc
+    if allowed:
+        best = allowed[0]  # sorted by priority asc, then R:R desc
         conf_icon = {'HIGH': '🟢', 'MEDIUM': '🟡', 'LOW': '🔴'}.get(best.get('confidence', 'LOW'), '🔴')
         priority_text = f"""\
 ## ⭐ 當前最優先 Setup
@@ -4863,17 +5024,20 @@ def generate_report(df_m30, df_h1, df_day, patterns, points, setups, daily_trend
 | 信號 | {best['direction']} — {best['pattern']} |
 | 確定性 | {conf_icon} {best['confidence']} |
 | 觸發狀態 | {best['entry_status']} |
+| 入場報價 | ${price_text(best['entry_price'])} |
 | 入場區間 | {best['entry_zone']} |
 | 🛑 止損 | {best['stop_loss']} |
-| 🎯 TP1 | {best['tp1']} (R:R {best['rr_tp1']}:1) |
+| 🎯 TP1 | {best['tp1']} (R:R {setup_rr_text(best)}) |
 | 日線配合 | {best['daily_alignment']} |
 
 """
     else:
         priority_text = "## ⭐ 當前最優先 Setup\n\n⚠️ 無有效交易信號 — 等待形態形成\n\n"
 
-    if setups:
-        best_side = 'BEARISH' if 'SELL' in setups[0].get('direction', '') else 'BULLISH'
+    if budgeted or (setups and not allowed):
+        vol_advice = '以各信號嘅預計止損風險及手數為準；低過最小手數唔開倉'
+    elif allowed:
+        best_side = 'BEARISH' if 'SELL' in allowed[0].get('direction', '') else 'BULLISH'
         vol_advice = _volume_risk_tier(counter_trend_severity(best_side, daily_trend, h1_trend))[1]
     else:
         vol_advice = _volume_risk_tier('ALIGNED')[1]
@@ -4890,7 +5054,7 @@ def generate_report(df_m30, df_h1, df_day, patterns, points, setups, daily_trend
 
 **日期:** {today} (HKT)  
 **框架:** M30 (主要) / H1 / 日線  
-**當前價格:** **${current:.2f}**  
+**當前價格:** **${price_text(current, cents=True)}**
 **數據源:** {_data_source_label()}  
 {basis_header}**日線趨勢:** {'🔴 **BEARISH**' if daily_trend['trend'] == 'BEARISH' else '🟢 **BULLISH**' if daily_trend['trend'] == 'BULLISH' else '🟡 **NEUTRAL**'} (強度: {daily_trend['strength']}/2)
 
@@ -4942,7 +5106,7 @@ def generate_report(df_m30, df_h1, df_day, patterns, points, setups, daily_trend
 | 📍 加注 | 突破前底/前頂（或跌穿 neckline） |
 | 🛑 止損 | 前頂之上 / 前底之下 + 1 ATR (必設!) |
 | 🎯 TP1 (1/3) | 1:1 RR 或 0.618 Fib ext (取較近) |
-| 🔄 0.786 深度回調 | 實驗性（港股 playbook，**未經 XAUUSD 138-sample 驗證**）; SL=回調浪極端, TP1=0.618, TP2=浪頂/底 |
+| 🔄 0.786 深度回調 | 實驗性；SL=浪端外 1 ATR，TP1=1R 或浪頂/底（取較近），TP2=浪頂/底或 2R |
 | 🎯 TP2 | {rule_tp2} |
 | 🎯 TP3 | {rule_tp3} |
 | ⏰ 最佳時段 | 17:00 (broker time) — 138-sample 64.3% 勝, +$340 (n=14) |
@@ -4974,7 +5138,7 @@ def generate_report(df_m30, df_h1, df_day, patterns, points, setups, daily_trend
 | 參數 | 建議 |
 |------|------|
 | M30 ATR | ${atr_m30:.1f} |
-| 平均風險/筆 | ~${avg_risk:.0f} |
+| 平均預計止損風險/筆 | {avg_risk}（{risk_note}） |
 | 建議倉位 | {vol_advice} |
 | ⛔ 大倉禁忌 | ≥0.16 歷史 27.3% -$147 (含 0.31 lot -$124); 0.05 = 20% -$290 (138-sample) |
 | 最大日交易數 | {MAX_DAILY_TRADES} 筆 (歷史: 17筆/日 = 過度交易); {RAPID_FIRE_WINDOW_MIN}min 內 ≤ {RAPID_FIRE_MAX_TRADES} 筆 |
@@ -5030,6 +5194,23 @@ def generate_report(df_m30, df_h1, df_day, patterns, points, setups, daily_trend
 # ═══════════════════════════════════════════════════════════
 # MAIN
 # ═══════════════════════════════════════════════════════════
+
+def _report_output_paths(output_path, want_json):
+    """(markdown_path, json_path) for one `--output` value.
+
+    `--output` may name either file — the cron passes the `.json` one and
+    paper_trade/xauusd_report read that exact path — so the JSON keeps
+    `output_path` (or its `.md` twin) and the Markdown always gets a different
+    name. json_path is None without `--json`.
+    """
+    if not want_json:
+        return output_path, None
+    root, ext = os.path.splitext(output_path)
+    if ext.lower() == '.md':
+        return output_path, root + '.json'
+    md_root = root if ext.lower() == '.json' else output_path
+    return md_root + '.md', output_path
+
 
 def main():
     parser = argparse.ArgumentParser(description='XAUUSD Pattern Analysis v3')
@@ -5092,7 +5273,7 @@ def main():
     _log(f"[*] M15 trend: {m15_result['m15_trend']} | RSI: {m15_result['m15_rsi']} | Suggestions: {len(m15_result['entry_suggestions'])}")
     m5_result = analyze_m5_entry_timing(df_m5, patterns, points, current, atr)
     _log(f"[*] M5 trend: {m5_result['m5_trend']} | RSI: {m5_result['m5_rsi']} | Suggestions: {len(m5_result['entry_suggestions'])}")
-    rebound = detect_rebound_signal(df_m15)
+    rebound = detect_rebound_signal(df_m15, source=M15_DATA_SOURCE)
     _log(f"[*] 反彈確認 (S3): {rebound['signal']} @ {rebound['entry']} ({rebound['reason']})")
 
     # 6. Multi-timeframe analysis (Daily + H1)
@@ -5137,11 +5318,12 @@ def main():
     else:
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         output_path = os.path.join(OUTPUT_DIR, f"xauusd_v3_{today}.md")
-    
-    with open(output_path, 'w', encoding='utf-8') as f:
+    md_path, json_path = _report_output_paths(output_path, args.json)
+
+    with open(md_path, 'w', encoding='utf-8') as f:
         f.write(report)
-    
-    _log(f"\n[OK] Report: {output_path}")
+
+    _log(f"\n[OK] Report: {md_path}")
     
     if args.json:
         tq_level, tq_advice = _time_quality_score()
@@ -5153,6 +5335,8 @@ def main():
             # MOMENTUM_HOLD_EXIT.
             'exit_model': exit_model_name(MOMENTUM_HOLD_EXIT, HYBRID_EXIT),
             'price': current,
+            'price_bar_time': _price_bar_time(df_m30, DATA_SOURCE),
+            **market_regime(df_m30['Close'].values),
             'data_source': _data_source_label(),
             'intraday_source': DATA_SOURCE,
             'daily_source': DAILY_DATA_SOURCE,
@@ -5164,10 +5348,11 @@ def main():
                 'signal': rebound['signal'],
                 'reason': rebound['reason'],
                 'bar_time': rebound['bar_time'],
+                'bar_time_utc': rebound['bar_time_utc'],
                 'entry': rebound['entry'],
                 'sma10': rebound['sma10'],
                 'prev_high3': rebound['prev_high3'],
-                'note': 'S3 反彈確認 + 3級馬丁 (0.01→0.04) — live paper sim 驗證中（歷史 backtest 有 look-ahead bias，修正後勝率 ~47% ≈ baseline，無歷史 edge）',
+                'note': 'S3 反彈確認 — 新紙倉預設固定 0.01 lot，實際手數以紙倉記錄為準；未證實有盈利優勢',
             },
             'post_spike': {
                 'active': spike_state is not None,
@@ -5216,7 +5401,6 @@ def main():
             # 曾經喺 backtest.py 被抄漏一半（見 push_eligible docstring）。
             'push_candidates': [s for s in setups if push_eligible(s)],
         }
-        json_path = output_path.replace('.md', '.json')
         with open(json_path, 'w', encoding='utf-8') as f:
             # default=_json_default（唔再係 str）：保留 bool/int/float 原生型別，
             # 避免 numpy bool 變成 truthy 嘅字串 "False"。

@@ -10,9 +10,9 @@ Discipline Guards (updated 2026-08-22, based on 138-trade combined sample):
     allowed up to SAME_DIR_MAX_CONCURRENT (3); 3rd tranche needs an existing
     same-dir LIVE ≥ +1R floating (pyramiding). Gate lives in discipline_check.
   - SL floor: reject SL < 0.8×ATR (too tight = noise stop-out)
-  - GC=F fallback closes: traded-range + series-basis check (fail if last
-    bar vs spot > $40); UNVERIFIED stays LIVE and is excluded from R
-  - Max daily loss: stop after -3R drawdown
+  - Only a fresh TradingView spot report may seed or price S3. Existing
+    staged exits and resting orders are checked against independent spot bars.
+  - Max daily loss: stop after -3R realized on the HKT close day, per book
   - Cooldown: block new trade < 15 min after last close (enforced)
   - Danger hour re-check: block seed at 07/18 broker even if JSON was analyzed earlier
   - Min holding: warn on close < 15 bars (scalping = poor expectancy in 138-sample)
@@ -30,11 +30,15 @@ Usage:
 import json, os, sys, argparse, tempfile, copy, math, glob
 from datetime import datetime, timezone, timedelta
 
-# Match backtest.py's adverse execution model.
-SLIPPAGE_TICKS = 0.15
-
 import numpy as np
 import yfinance as yf
+
+from xauusd_accounting import (
+    CONTRACT_MULTIPLIER, HKT, SLIPPAGE_TICKS, EntryControls, SetupPrices, counts_toward_r as _counts_toward_r,
+    entry_fill, is_experimental as _is_experimental, price_contract_ok, price_text, quote_price,
+    realized_r_on, stop_risk_usd, tighten_stop, trusted_closes,
+)
+from xauusd_diagnostics import UNKNOWN, entry_session, excursion_fields, update_excursions
 
 # TradingView data feed (preferred for spot XAUUSD)
 try:
@@ -129,6 +133,35 @@ def _env_float(name, default, tag, allow_zero=False):
     return val
 
 
+def _env_int(name, default, tag, lo, hi):
+    """Parse-safe signed integer env read, inclusive range [lo, hi].
+
+    Same contract as `_env_float` (bad value → warn + default, never an import
+    crash) but negatives are legal — the broker UTC offset defaults to -3.
+    ⚠️ Must behave exactly like analyze_v3's helper of the same name (the test
+    compares both on every bad value).
+    """
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return int(default)
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        print(f"⚠️ [{tag}] {name}={raw!r} 唔係整數 — 用預設 {default}")
+        return int(default)
+    if not lo <= val <= hi:
+        print(f"⚠️ [{tag}] {name}={raw!r} 超出 {lo}..{hi} — 用預設 {default}")
+        return int(default)
+    return val
+
+
+# Seeds are booked at the report's prices and the martingale opens/closes at
+# its `price`, so an older report is not traded on. Paper runs after the push
+# steps (README step 2 already stops pushes past 5 min), so the limit has to
+# cover that delay, yet stay short enough to refuse an earlier tick's report.
+MAX_REPORT_AGE_MIN = _env_float("XAUUSD_MAX_REPORT_AGE_MIN", 10, "新鮮度")
+
+
 # ═══════════════════════════════════════════════════════════
 # 出場參數（2026-09-28 修 dead config）
 # ═══════════════════════════════════════════════════════════
@@ -213,6 +246,17 @@ def _pinned_exit_flags(exit_model):
     return bool(exit_model), False
 
 
+def _report_exit_pin(data):
+    """Convert the producer's choice to the ledger format before placing an order."""
+    model = data.get("exit_model")
+    if model is not None and not isinstance(model, bool):
+        if not isinstance(model, str) or model.strip().lower() not in EXIT_MODELS:
+            print(f"⛔ 未知報告 exit_model={model!r}，唔開新倉")
+            return None
+    # Old reports without a model keep the historical process default.
+    return _exit_model_pin(*_pinned_exit_flags(model))
+
+
 ANTI_MARTINGALE = True         # Block volume increase after consecutive losses
 # 2026-09-08 review: 5 was dead config — MAX_DAILY_LOSS_R=3 always fires first
 # (5 losses ≥ 3R). 3 same-day consecutive losses is the earliest point at which
@@ -234,19 +278,27 @@ DANGER_HOURS = {7, 18}         # 07/18 broker hard-block (138-sample)
 DIR_BIAS_LIMIT = 3             # Warn when 3+ consecutive trades same direction
 
 
-def _broker_hour(data=None):
-    """Current hour in broker-local time (matches analyze_v3 JSON metadata)."""
-    offset = -3
+def _broker_offset(data=None):
+    """Broker UTC offset in hours: the report's own value, else env, else -3."""
     if data and isinstance(data.get('time_quality'), dict):
-        offset = int(data['time_quality'].get('broker_utc_offset_hours', offset))
-    elif os.environ.get('BROKER_UTC_OFFSET_HOURS'):
-        offset = int(os.environ['BROKER_UTC_OFFSET_HOURS'])
-    return (datetime.now(timezone.utc).hour + offset) % 24
+        raw = data['time_quality'].get('broker_utc_offset_hours', -3)
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            print(f"⚠️ [時段] report broker_utc_offset_hours={raw!r} 唔係整數 — 用 -3")
+            return -3
+    return _env_int('BROKER_UTC_OFFSET_HOURS', -3, '時段', -12, 14)
 
 
-def _runtime_danger_blocked(data=None):
+def _broker_hour(data=None, now=None):
+    """Current hour in broker-local time (matches analyze_v3 JSON metadata)."""
+    utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    return (utc.hour + _broker_offset(data)) % 24
+
+
+def _runtime_danger_blocked(data=None, now=None):
     """Re-check danger hour at seed time (07/18 broker — 138-sample hard-block)."""
-    return _broker_hour(data) in DANGER_HOURS
+    return _broker_hour(data, now) in DANGER_HOURS
 
 
 def _setup_is_seedable(setup):
@@ -278,6 +330,21 @@ def _ledger_push_suppressed(setup):
         return None
     val = setup.get('push_suppressed')
     return val if isinstance(val, bool) else None
+
+
+def _book_view(log, experimental):
+    """The slice of the ledger one book's discipline is judged against.
+
+    Seeding ignores push_suppressed on purpose (limit modes collect real
+    fills), so the ledger holds two populations. Daily loss, cooldown,
+    stacking and anti-martingale must each see only their own book, or
+    experimental trades veto live-mirror seeds and that book stops mirroring
+    live. Dedup and trade ids keep using the whole ledger.
+    """
+    return {
+        "trades": [t for t in log.get("trades", []) if _is_experimental(t) is experimental],
+        "history": [h for h in log.get("history", []) if _is_experimental(h) is experimental],
+    }
 
 
 def _parse_entry_from_setup(setup, current_price):
@@ -314,6 +381,23 @@ def _setup_price(s, key):
     return float(s[key].split("$")[1].split(" ")[0])
 
 
+def _entry_prices(setup, current_price):
+    """Use the same validated, unslipped bracket for seeding and historical replay."""
+    if not price_contract_ok(setup):
+        raise ValueError("Invalid numeric bracket or TP1 below 1R")
+    prices = SetupPrices.from_setup(setup)
+    if prices is not None:
+        return prices
+    # A pre-mill report may only have dollar labels. Do not reinterpret its
+    # old eligibility flag using levels rounded for display by the old writer.
+    levels = (_parse_entry_from_setup(setup, current_price),
+              float(str(setup["stop_loss"]).replace("$", "").replace(",", "")),
+              _setup_price(setup, "tp1"), _setup_price(setup, "tp2"))
+    if any(v is None or not math.isfinite(v) for v in levels):
+        raise ValueError("Missing or nonfinite legacy level")
+    return SetupPrices.at(_norm_dir(setup.get("direction")), *levels)
+
+
 def _last_close_dt(log):
     """Most recent close timestamp from history."""
     latest = None
@@ -326,12 +410,12 @@ def _last_close_dt(log):
     return latest
 
 
-def _cooldown_active(log):
+def _cooldown_active(log, now=None):
     """True if last close was within COOLDOWN_MINUTES."""
     last = _last_close_dt(log)
     if last is None:
         return False
-    elapsed = (datetime.now(timezone.utc) - last).total_seconds() / 60.0
+    elapsed = ((now or datetime.now(timezone.utc)) - last).total_seconds() / 60.0
     return elapsed < COOLDOWN_MINUTES
 
 
@@ -358,7 +442,7 @@ def _finite_px(val):
         return None
     try:
         x = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(x):
         return None
@@ -430,9 +514,6 @@ def _calendar_date(val):
     return s
 
 
-HKT = timezone(timedelta(hours=8))
-
-
 def _hkt_day(ts):
     """Trade-day (HKT) for a close/seed stamp.
 
@@ -500,7 +581,7 @@ def _trade_signal_key(trade):
 
 def _format_entry(px):
     v = _finite_px(px)
-    return f"{v:.2f}" if v is not None else "?"
+    return price_text(v, cents=True) if v is not None else "?"
 
 
 def _iter_log_records(log):
@@ -571,9 +652,45 @@ def _close_venue_confirmed(data_source):
     return data_source in CLOSE_DECISIVE_SOURCES
 
 
-def _counts_toward_r(record):
-    """UNVERIFIED closes must not affect R aggregates or discipline."""
-    return record.get("verified") is not False
+def _tv_spot_source(source):
+    """Match the intraday venue, never the daily feed in a composite display label."""
+    if not isinstance(source, str):
+        return False
+    primary = source.split("（M30/H1）", 1)[0].strip().lower()
+    return primary in ("tv", "oanda:xauusd", "tradingview (oanda:xauusd)")
+
+
+def _quote_time(stamp):
+    """Require an ISO timestamp, not a date, epoch number or truncated prefix."""
+    if not isinstance(stamp, str) or ":" not in stamp:
+        return None
+    try:
+        dt = datetime.fromisoformat(stamp.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _quote_block_reason(data, now=None):
+    """Shared by the CLI and direct callers; rejected ticks cannot consume signals."""
+    reason = _report_stale_reason(data, now)
+    if reason:
+        return reason
+    source = data.get("intraday_source", data.get("data_source"))
+    if not _tv_spot_source(source):
+        return f"報價來源 {source!r} 未確認為 TradingView OANDA:XAUUSD"
+    price = _finite_px(data.get("price"))
+    if price is None or price <= 0:
+        return "現價缺失或無效"
+    return None
+
+
+def _entry_is_spot(record):
+    # Pre-pin open trades have no source. Allow those to unwind on TV only,
+    # without retroactively stamping their entry as verified.
+    return _tv_spot_source(record.get("entry_data_source", "tv"))
 
 
 def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=None, data_source="tv",
@@ -605,6 +722,11 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
     r_tp1 = float(st.get("r_tp1") or 0.0)
     r_tp2 = float(st.get("r_tp2") or 0.0)
     bars_held = int(st.get("bars_held") or 0)
+    distances = (0.0, 0.0)
+    if bars_held:
+        # A pre-upgrade truncated replay has no evidence of the earlier path.
+        prior = (_finite_px(st.get("mfe")), _finite_px(st.get("mae")))
+        distances = prior if all(v is not None and v >= 0 for v in prior) else None
     # 2026-09-01 momentum-hold exit (mentor 129-trade): after TP1, remaining
     # 2/3 rides a trailing stop instead of fixed TP2, and the effective stop
     # moves to breakeven so a late reversal can never turn the trade into a
@@ -696,6 +818,11 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
             tp_dists = [abs(lvl - bar_open) for hit, lvl in tp_levels
                         if not hit and lvl > 0 and high >= lvl]
         stop_first = bool(stop_in and (not tp_dists or abs(eff_stop - bar_open) <= min(tp_dists)))
+        tp1_in = not tp1_hit and tp1 > 0 and (low <= tp1 if is_sell else high >= tp1)
+        distances = update_excursions(
+            distances, entry, is_sell, high, low, bar_open=raw_open,
+            stop_hit=eff_stop if stop_in else None,
+            tp_first=tp1 if tp1_in and not stop_first else None)
 
         if stop_in and stop_first:
             fill = _exit_fill(eff_stop, raw_open, is_sell, is_stop=True,
@@ -706,12 +833,13 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
             trail_exit = trail_active and trail_stop is not None
             verified = _guard_close(fill)
             return {
+                **excursion_fields(distances, risk),
                 "closed": True,
                 "result": "Trail" if trail_exit else "SL",
                 "pnl_r": round(total_r, 2),
                 "bars_held": bars_held,
                 "exit_model": exit_pin,
-                "close_price": round(fill, 2),
+                "close_price": quote_price(fill),
                 "tp1_hit": tp1_hit,
                 "tp2_hit": tp2_hit,
                 "verified": verified,
@@ -726,7 +854,7 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
                                    if last_bar_dt is not None else None),
             }
 
-        if not tp1_hit and tp1 > 0 and ((is_sell and low <= tp1) or (not is_sell and high >= tp1)):
+        if tp1_in:
             tp1_hit = True
             fill = _exit_fill(tp1, raw_open, is_sell, is_stop=False,
                               bar_low=low, bar_high=high)
@@ -738,9 +866,10 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
             # fills at entry∓slippage = loss). A bar that GAPS through BE
             # fills at open∓slippage instead — a small realised loss, which
             # is the honest outcome.
-            if momentum_hold and not trail_active:
+            if momentum_hold:
                 trail_active = True
-                trail_stop = (entry - SLIPPAGE_TICKS) if is_sell else (entry + SLIPPAGE_TICKS)
+                floor = entry_fill(entry, "SELL" if is_sell else "BUY")
+                trail_stop = tighten_stop(stop, trail_stop, floor, is_sell=is_sell)
 
         # Momentum-hold: fixed TP2 retired once TP1 arms the BE/trail tail;
         # the tail exits via trail (or timeout) so winners can run. Hybrid
@@ -770,12 +899,13 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
             trail_exit = trail_exit_prebar
             verified = _guard_close(fill)
             return {
+                **excursion_fields(distances, risk),
                 "closed": True,
                 "result": "Trail" if trail_exit else "SL",
                 "pnl_r": round(total_r, 2),
                 "bars_held": bars_held,
                 "exit_model": exit_pin,
-                "close_price": round(fill, 2),
+                "close_price": quote_price(fill),
                 "tp1_hit": tp1_hit,
                 "tp2_hit": tp2_hit,
                 "verified": verified,
@@ -791,12 +921,13 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
             total_r = r_tp1 + r_tp2 + r_exit * portions_open / 3.0
             verified = _guard_close(fill)
             return {
+                **excursion_fields(distances, risk),
                 "closed": True,
                 "result": f"Timeout ({MAX_BARS_HELD} bars)",
                 "pnl_r": round(total_r, 2),
                 "bars_held": bars_held,
                 "exit_model": exit_pin,
-                "close_price": round(fill, 2),
+                "close_price": quote_price(fill),
                 "tp1_hit": tp1_hit,
                 "tp2_hit": tp2_hit,
                 "verified": verified,
@@ -816,19 +947,12 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
         # 2026-09-28: 門檻同距離以前係寫死嘅 2.0 / 1.5 → 兩個 env 變數完全冇效。
         if (tp2_hit or profit >= TRAIL_PROFIT_ATR * atr
                 or (momentum_hold and tp1_hit)):
-            if is_sell:
-                new_trail = close_px + TRAIL_STOP_ATR * atr
-                if trail_stop is None or new_trail < trail_stop:
-                    trail_stop = new_trail
-                trail_stop = min(trail_stop, stop)
-            else:
-                new_trail = close_px - TRAIL_STOP_ATR * atr
-                if trail_stop is None or new_trail > trail_stop:
-                    trail_stop = new_trail
-                trail_stop = max(trail_stop, stop)
+            new_trail = close_px + TRAIL_STOP_ATR * atr if is_sell else close_px - TRAIL_STOP_ATR * atr
+            trail_stop = tighten_stop(stop, trail_stop, new_trail, is_sell=is_sell)
             trail_active = True
 
     return {
+        **excursion_fields(distances if bars_held else None, risk),
         "closed": False,
         "result": "LIVE",
         "pnl_r": 0.0,
@@ -837,16 +961,17 @@ def _simulate_staged_exit(bars, entry, stop, tp1, tp2, direction, atr, seed_dt=N
         "tp1_hit": tp1_hit,
         "tp2_hit": tp2_hit,
         "trail_active": trail_active,
-        "trail_stop": round(trail_stop, 2) if trail_stop is not None else None,
-        "r_tp1": round(r_tp1, 4),
-        "r_tp2": round(r_tp2, 4),
+        # Checkpoint state is input to the next bar, not a display value.
+        "trail_stop": trail_stop,
+        "r_tp1": r_tp1,
+        "r_tp2": r_tp2,
         "last_bar_time": last_bar_dt.strftime('%Y-%m-%dT%H:%M:%SZ') if last_bar_dt is not None else None,
     }
 
 
 def load_log():
     if os.path.exists(LOG_PATH):
-        with open(LOG_PATH) as f:
+        with open(LOG_PATH, encoding="utf-8") as f:
             return json.load(f)
     return {"trades": [], "history": []}
 
@@ -857,7 +982,7 @@ def save_log(log):
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".paper_trade_log.", suffix=".tmp", dir=parent)
     try:
-        with os.fdopen(fd, 'w') as f:
+        with os.fdopen(fd, 'w', encoding="utf-8") as f:
             json.dump(log, f, indent=2, ensure_ascii=False, default=str)
             f.flush()
             os.fsync(f.fileno())
@@ -873,8 +998,8 @@ def save_log(log):
 # ⚠️ Historical study had look-ahead bias (entry before signal confirm);
 # honest protocol: ~47% win rate ≈ baseline — NO historical edge.
 # This sim collects LIVE honest data (analyzes after bar close, enters at
-# then-current price) to verify the strategy for real. 3 levels 0.01→0.04,
-# level up only after consecutive loss, reset to 0.01 after a win.
+# then-current price). New positions use 0.01 lot by default. Only an explicit
+# MART_FIXED_LOT=0 re-enables the old 0.01 → 0.02 → 0.04 experiment.
 # Independent state file — never touches the main paper_trade_log.
 # Informational only: no push gate impact.
 # ═══════════════════════════════════════════════════════════
@@ -882,12 +1007,15 @@ MARTINGALE_PATH = os.path.expanduser(
     os.environ.get("XAUUSD_PAPER_MARTINGALE") or "~/.hermes/reports/paper_martingale.json"
 )
 MART_LOT0 = 0.01
-MART_MAX_LEVEL = 3            # 0.01 → 0.02 → 0.04 (study: 3 levels capture all gains)
+MART_FIXED_LOT = os.environ.get("MART_FIXED_LOT") != "0"
+if os.environ.get("MART_FIXED_LOT") not in (None, "", "0", "1"):
+    print("⚠️ [S3] MART_FIXED_LOT 只接受 0 或 1，使用固定 0.01 lot", file=sys.stderr)
+MART_MAX_LEVEL = 3
 MART_HOLD_MINUTES = 10        # snapshot close at ~10 min hold
 # 2026-09-08 review: round-trip cost per oz (spread + slippage). XAUUSD retail
 # spread is ~$0.20-0.40; the honest replay showed spread alone flips the 60-day
 # result from +$107 to -$290, so a sim that ignores it cannot validate an edge.
-MART_COST_PER_OZ = float(os.environ.get("MART_COST_PER_OZ", "0.30"))
+MART_COST_PER_OZ = _env_float("MART_COST_PER_OZ", 0.30, "馬丁", allow_zero=True)
 # Equity floor: stop opening new positions once equity falls through this.
 # 2026-12-07: 105 trades showed the signal itself is negative-expectancy
 # (flat-to-base-lot still -$80), so the doubling is not the cause. The floor
@@ -999,7 +1127,39 @@ def _readable_setups(data):
     return isinstance((data or {}).get("setups", None), list)
 
 
-def _shadow_open(st, s_time, price):
+def _new_quote_path(at):
+    return {"last_time": at.isoformat(), "samples": 0, "mfe_usd": 0.0, "mae_usd": 0.0}
+
+
+def _sample_quote_path(position, price, at):
+    """S3 has no stop or intrabar path. Record only distinct observed spot marks."""
+    path = position.get("quote_path")
+    if path is None:
+        return  # don't reconstruct a legacy position from its close alone
+    # Optional measurements must never prevent the underlying trade from closing.
+    if not isinstance(path, dict):
+        position["quote_path"] = None
+        return
+    previous = _quote_time(path.get("last_time"))
+    samples = path.get("samples")
+    mfe, mae = _finite_px(path.get("mfe_usd")), _finite_px(path.get("mae_usd"))
+    entry, lot = _finite_px(position.get("entry")), _finite_px(position.get("lot"))
+    if (previous is None or type(samples) is not int or samples < 0
+            or mfe is None or mae is None or min(mfe, mae) < 0
+            or entry is None or lot is None or min(entry, lot) <= 0):
+        position["quote_path"] = None
+        return
+    if at <= previous:
+        return
+    move = (price - entry) * lot * CONTRACT_MULTIPLIER
+    if not math.isfinite(move):
+        position["quote_path"] = None
+        return
+    path.update(last_time=at.isoformat(), samples=samples + 1,
+                mfe_usd=max(mfe, round(move, 2)), mae_usd=max(mae, round(-move, 2)))
+
+
+def _shadow_open(st, s_time, price, quote_at):
     """Record the counterfactual entry for a signal option B just blocked.
 
     Base size only and NO doubling. The ungated engine's level depended on
@@ -1025,13 +1185,15 @@ def _shadow_open(st, s_time, price):
         return
     st["shadow"].append({
         "signal_time": s_time,
-        "open_time": _mart_now().isoformat(),
+        "open_time": quote_at.isoformat(),
+        "quote_path": _new_quote_path(quote_at),
+        "entry_data_source": "tv",
         "entry": price,
         "lot": MART_SHADOW_LOT,
     })
 
 
-def _shadow_close(st, price):
+def _shadow_close(st, price, quote_at):
     """Close every ripe shadow entry; each keeps its own 10-minute clock.
 
     Returns the number closed. Malformed entries are dropped loudly rather than
@@ -1047,7 +1209,11 @@ def _shadow_close(st, price):
         return 0
     keep, closed = [], 0
     for sh in book:
-        if _mart_elapsed_minutes(sh.get("open_time"), _mart_now()) < MART_HOLD_MINUTES:
+        if not _entry_is_spot(sh):
+            keep.append(sh)
+            continue
+        _sample_quote_path(sh, price, quote_at)
+        if _mart_elapsed_minutes(sh.get("open_time"), quote_at) < MART_HOLD_MINUTES:
             keep.append(sh)
             continue
         try:
@@ -1056,7 +1222,7 @@ def _shadow_close(st, price):
         except (KeyError, TypeError, ValueError):
             print(f"⚠️ [馬丁] 👻 影子倉資料壞 — 丟棄: {sh!r}")
             continue
-        oz = lot / MART_LOT0
+        oz = lot * CONTRACT_MULTIPLIER
         gross = (price - entry) * oz
         cost = MART_COST_PER_OZ * oz
         pnl = gross - cost
@@ -1064,7 +1230,10 @@ def _shadow_close(st, price):
         st.setdefault("shadow_trades", []).append({
             "signal_time": sh.get("signal_time"),
             "open_time": sh.get("open_time"),
-            "close_time": _mart_now().isoformat(),
+            "close_time": quote_at.isoformat(),
+            "quote_path": sh.get("quote_path"),
+            "entry_data_source": sh.get("entry_data_source"),
+            "close_data_source": "tv",
             "entry": entry,
             "exit": price,
             "lot": lot,
@@ -1110,7 +1279,7 @@ def _martingale_fresh_state():
 def load_martingale_state():
     if os.path.exists(MARTINGALE_PATH):
         try:
-            with open(MARTINGALE_PATH) as f:
+            with open(MARTINGALE_PATH, encoding="utf-8") as f:
                 st = json.load(f)
             st.setdefault("max_level", MART_MAX_LEVEL)
             st.setdefault("trades", [])
@@ -1156,7 +1325,7 @@ def save_martingale_state(st):
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".paper_martingale.", suffix=".tmp", dir=parent)
     try:
-        with os.fdopen(fd, 'w') as f:
+        with os.fdopen(fd, 'w', encoding="utf-8") as f:
             json.dump(st, f, indent=2, ensure_ascii=False, default=str)
             f.flush()
             os.fsync(f.fileno())
@@ -1273,10 +1442,10 @@ def _maybe_stale_level_reset(st, now):
 
 
 def run_martingale_cycle(data):
-    """One cycle per cron tick (~10 min). Mirrors the 60-day real-path study:
-       open on new S3 signal; close when hold >= 10 min; loss → next level."""
-    sig = (data or {}).get("rebound_martingale") or {}
-    price = _finite_px((data or {}).get("price"))
+    """Open a new S3 signal at the tick quote, settle after at least 10 minutes."""
+    sig = (data or {}).get("rebound_martingale")
+    if not isinstance(sig, dict):
+        sig = {}
     # S3 (detect_rebound_signal) is LONG-only today — it needs a bullish M15 bar —
     # and analyze_v3 does not emit a direction for it. Prefer an explicit
     # `direction` if one ever appears there, else assume BUY; document rather
@@ -1289,31 +1458,36 @@ def run_martingale_cycle(data):
         # Nothing to do — silent (keeps cron output quiet)
         return st
 
+    blocked = _quote_block_reason(data, now)
+    if blocked:
+        print(f"⏸️ [馬丁] {blocked} — 保留持倉、級別及信號")
+        return st
+    price = float(data["price"])
+    # A cron retry of one snapshot cannot mature a ten-minute position.
+    quote_at = _quote_time(data["generated_at"])
+
     # ---- 0. Counterfactual book: close ripe shadow entries ----
     # Runs before the payload guard below so a broken analyzer payload can never
     # strand a shadow position, and is wrapped because this is the OBSERVATION
     # layer: it must never be able to stop a real close.
     try:
-        _shadow_close(st, price)
+        _shadow_close(st, price, quote_at)
     except Exception as e:                                    # noqa: BLE001
         print(f"⚠️ [馬丁] 👻 影子倉平倉出錯（唔影響真倉）: {e!r}")
 
-    if "rebound_martingale" not in (data or {}):
-        print("⚠️ [馬丁] 報告無 rebound_martingale 欄位 — analyzer 未支援, 跳過")
-        save_martingale_state(st)   # step 0 may have closed a shadow — must persist
-        return st
-
-    # ---- 1. Close ripe position ----
+    # ---- 1. Close ripe position, even if the signal payload is missing ----
     if st.get("open"):
         op = st["open"]
-        if price is None:
-            print("⚠️ [馬丁] 有持倉但無現價 — 保持 LIVE")
+        if not _entry_is_spot(op):
+            print("⏸️ [馬丁] 開倉來源與現貨唔一致，暫停結算，請核對帳簿")
+            save_martingale_state(st)
             return st
-        if _mart_elapsed_minutes(op.get("open_time"), now) >= MART_HOLD_MINUTES:
+        _sample_quote_path(op, price, quote_at)
+        if _mart_elapsed_minutes(op.get("open_time"), quote_at) >= MART_HOLD_MINUTES:
             exit_px = price
             entry_px = float(op["entry"])
             lot = float(op["lot"])
-            oz = lot / MART_LOT0                          # 0.01 lot = 1 oz
+            oz = lot * CONTRACT_MULTIPLIER
             gross = (exit_px - entry_px) * oz
             cost = MART_COST_PER_OZ * oz
             pnl = gross - cost
@@ -1331,14 +1505,21 @@ def run_martingale_cycle(data):
                 st["cur_loss_streak"] += 1
                 st["longest_loss_streak"] = max(st["longest_loss_streak"],
                                                 st["cur_loss_streak"])
-                if MART_RESET_AFTER_MAX and st["level"] >= st["max_level"] - 1:
+                if (MART_FIXED_LOT or op.get("sizing") == "fixed" or
+                        (MART_RESET_AFTER_MAX and st["level"] >= st["max_level"] - 1)):
                     st["level"] = 0
                 else:
                     st["level"] = min(st["level"] + 1, st["max_level"] - 1)
             st["trades"].append({
                 "signal_time": op.get("signal_time"),
                 "open_time": op.get("open_time"),
-                "close_time": now.isoformat(),
+                "close_time": quote_at.isoformat(),
+                "quote_path": op.get("quote_path"),
+                "entry_session": op.get("entry_session"),
+                "market_regime": op.get("market_regime"),
+                "entry_data_source": op.get("entry_data_source"),
+                "close_data_source": "tv",
+                "sizing": op.get("sizing", "progression"),
                 "entry": entry_px,
                 "signal_close": op.get("signal_close"),
                 "exit": exit_px,
@@ -1356,7 +1537,10 @@ def run_martingale_cycle(data):
     # ---- 1b. Release a frozen level before sizing the next position ----
     # Runs after the close step (so a position that just closed counts as fresh)
     # and before the open step (so the lot size uses the released level).
-    _maybe_stale_level_reset(st, now)
+    if MART_FIXED_LOT and st["open"] is None:
+        st["level"] = 0  # a saved escalation must not size the first fixed trade
+    else:
+        _maybe_stale_level_reset(st, now)
 
     # ---- 2. Open on new S3 signal ----
     # 2026-09-08 review: fill at the LIVE price at this cron tick, not at the
@@ -1364,7 +1548,7 @@ def run_martingale_cycle(data):
     # filling at its close is look-ahead — the same bias the honest protocol
     # removed from the historical study. `signal_close` is kept for reference.
     if st.get("open") is None:
-        s_on = sig.get("signal")
+        s_on = sig.get("signal") is True
         s_time = sig.get("bar_time")
         s_close = _finite_px(sig.get("entry"))
         if s_on and s_time and s_time != st.get("last_signal_time"):
@@ -1374,8 +1558,14 @@ def run_martingale_cycle(data):
             # further from the bar (the 09-08 fix above already accepts a stale
             # *price*, but that is a fill convention, not a licence to re-judge
             # a bar until the answer is convenient).
-            if price is None:
-                print("⚠️ [馬丁] S3 信號但無現價 — 唔開倉 (唔用 bar close 補位)")
+            signal_at = _quote_time(sig.get("bar_time_utc"))
+            if not _tv_spot_source(data.get("m15_source")):
+                print("⏸️ [馬丁] M15 信號唔係同一現貨來源，唔開倉")
+            elif ("bar_time_utc" in sig or "price_bar_time" in data) and (
+                    signal_at is None or not timedelta(minutes=15) <= quote_at - signal_at < timedelta(minutes=30)):
+                # Price and signal are independent feeds. A fresh M30 quote
+                # can settle an S3 position, but cannot refresh an old signal.
+                print("⏸️ [馬丁] M15 信號唔係最近已收市嘅 bar，唔開倉")
             elif MART_REQUIRE_ALIGNED and not _readable_setups(data):
                 # Missing/None/ill-typed producer payload = upstream failure, NOT
                 # a policy decision: do not consume the bar, so a transient
@@ -1385,7 +1575,7 @@ def run_martingale_cycle(data):
                 if st.get("last_no_setups_bar") != s_time:
                     st["last_no_setups_bar"] = s_time
                     st["n_blocked_no_setups"] = st.get("n_blocked_no_setups", 0) + 1
-                    _shadow_open(st, s_time, price)
+                    _shadow_open(st, s_time, price, quote_at)
                 print("⚠️ [馬丁] 報告無可用 setups 欄位 — 無法判斷對齊, 唔開倉 (bar 保留待重試)")
             elif MART_REQUIRE_ALIGNED and not _martingale_aligned(
                     (data or {}).get("setups"), side=sig_side):
@@ -1393,20 +1583,25 @@ def run_martingale_cycle(data):
                 st["n_blocked_unaligned"] = st.get("n_blocked_unaligned", 0) + 1
                 print("[馬丁] ⏭ S3 信號但主策略無 ALIGNED 同向 setup — 唔開倉 "
                       "(option B 2026-09-18；MART_ALIGNED_OFF=1 可關)")
-                _shadow_open(st, s_time, price)
+                _shadow_open(st, s_time, price, quote_at)
             else:
                 floor = _mart_equity_floor()
                 if floor is not None and st.get("equity_usd", 0.0) <= floor:
                     st["last_signal_time"] = s_time
                     st["n_blocked_equity_floor"] = st.get("n_blocked_equity_floor", 0) + 1
                     print(f"[馬丁] 🛑 equity ${st['equity_usd']:+.2f} ≤ 上限 ${floor:.0f} — 唔開新倉")
-                    _shadow_open(st, s_time, price)
+                    _shadow_open(st, s_time, price, quote_at)
                 else:
                     level = st.get("level", 0)
                     lot = MART_LOT0 * 2 ** level
                     st["open"] = {
                         "signal_time": s_time,
-                        "open_time": now.isoformat(),
+                        "open_time": quote_at.isoformat(),
+                        "quote_path": _new_quote_path(quote_at),
+                        "entry_session": entry_session(quote_at),
+                        "market_regime": data.get("market_regime", UNKNOWN),
+                        "entry_data_source": "tv",
+                        "sizing": "fixed" if MART_FIXED_LOT else "progression",
                         "entry": price,
                         "signal_close": s_close,
                         "lot": lot,
@@ -1420,7 +1615,8 @@ def run_martingale_cycle(data):
     n = st["n_wins"] + st["n_losses"]
     wr = f"{st['n_wins']/n:.1%}" if n else "-"
     mr = f"maxDD ${-st['max_drawdown_usd']:.2f}" if st["max_drawdown_usd"] else "maxDD $0"
-    print(f"[馬丁] 狀態: 級{st['level']+1} | equity ${st['equity_usd']:+.2f} | {mr} | "
+    sizing = "固定 0.01 lot" if MART_FIXED_LOT else f"三級加碼 (級{st['level']+1})"
+    print(f"[S3] 新倉: {sizing} | equity ${st['equity_usd']:+.2f} | {mr} | "
           f"勝率 {wr} ({st['n_wins']}/{n}) | 最長連蝕 {st['longest_loss_streak']}"
           + (f" | ⏭未對齊 {st['n_blocked_unaligned']}" if st.get("n_blocked_unaligned") else "")
           + (f" | ⚠️無 setups {st['n_blocked_no_setups']}" if st.get("n_blocked_no_setups") else "")
@@ -1474,33 +1670,23 @@ def _parse_dt(val):
             dt = pd.Timestamp(val).to_pydatetime()
         except Exception:
             return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    if dt != dt:  # pandas.NaT also passes isinstance(datetime)
+        return None
+    try:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
-def _daily_loss_r(log):
-    """Sum of pnl_r for trusted CLOSED trades today. UNVERIFIED excluded.
-
-    2026-08-25: compare against the report date written into seeded_date.
-    2026-09-11: that date is now HKT (was UTC) so the circuit breaker matches
-    the 07:00-23:59 HKT cron window instead of UTC midnight (08:00 HKT), which
-    split a single trading session across two "days".
-    """
-    today = datetime.now(HKT).strftime('%Y-%m-%d')
-    total = 0
-    for t in log.get("trades", []):
-        if t.get("status") == "CLOSED" and t.get("seeded_date") == today and _counts_toward_r(t):
-            r = t.get("pnl_r", 0)
-            if r: total += r
-    for h in log.get("history", []):
-        if h.get("seeded_date") == today and _counts_toward_r(h):
-            r = h.get("pnl_r", 0)
-            if r: total += r
-    return total
+def _daily_loss_r(log, now=None):
+    """The same realized HKT close-day PnL shown in the cron status."""
+    day = (now or datetime.now(HKT)).astimezone(HKT).date().isoformat()
+    return realized_r_on(trusted_closes(log), day)
 
 
-def _consecutive_losses(log):
+def _consecutive_losses(log, now=None):
     """Count consecutive losses closed on the same HKT day (anti same-day tilt).
 
     2026-09-03 (方案 C): 只防即日 tilt — 只數「喺同一日平倉」嘅連續虧損。
@@ -1509,15 +1695,12 @@ def _consecutive_losses(log):
     2026-09-11: 日界由 UTC 改為 HKT（配合交易日定義），closed_time 本身
     仍然係 UTC ISO，所以逐條轉 HKT 先比。
     """
-    today = datetime.now(HKT).strftime('%Y-%m-%d')
+    today = (now or datetime.now(HKT)).astimezone(HKT).date().isoformat()
     count = 0
-    for t in reversed(log.get("history", [])):
-        if not _counts_toward_r(t):
-            continue
+    for t in reversed(list(trusted_closes(log))):
         r = t.get("pnl_r", 0)
         if r < 0:
-            closed = t.get("closed_time") or t.get("seeded_time") or ""
-            day = _hkt_day(closed)
+            day = _hkt_day(t.get("closed_time") or t.get("seeded_time") or "")
             if day != today:
                 break
             count += 1
@@ -1579,17 +1762,18 @@ def _consecutive_same_direction(log, direction):
     return count
 
 
-def discipline_check(log, direction, volume, sl_price, entry_price, atr):
+def discipline_check(log, direction, volume, sl_price, entry_price, atr, *, now=None):
     """Multi-stage discipline guard. Returns (pass: bool, reason: str)."""
+    now = now or datetime.now(timezone.utc)
     # ── 1. Daily loss limit ──
-    daily_r = _daily_loss_r(log)
+    daily_r = _daily_loss_r(log, now)
     if daily_r <= -MAX_DAILY_LOSS_R:
         return False, f"🚫 Daily loss limit: {daily_r:.1f}R — no new trades"
 
     # ── 2. Cooldown after last close ──
-    if _cooldown_active(log):
+    if _cooldown_active(log, now):
         last = _last_close_dt(log)
-        mins = (datetime.now(timezone.utc) - last).total_seconds() / 60.0 if last else 0
+        mins = (now - last).total_seconds() / 60.0 if last else 0
         return False, f"🚫 Cooldown: {mins:.0f}min since last close (< {COOLDOWN_MINUTES}min)"
 
     # ── 3. Anti-stacking: opposite always blocked; same-dir capped ──
@@ -1617,7 +1801,7 @@ def discipline_check(log, direction, volume, sl_price, entry_price, atr):
 
     # ── 4. Anti-martingale ──
     if ANTI_MARTINGALE:
-        consec_loss = _consecutive_losses(log)
+        consec_loss = _consecutive_losses(log, now)
         if consec_loss >= ANTI_MART_LOSS_LIMIT and volume > 0.01:
             return False, f"🚫 Anti-martingale: {consec_loss} consecutive losses → volume capped at 0.01"
 
@@ -1670,13 +1854,251 @@ def _entry_shape_ok(entry, stop, price, is_sell):
     return True, "ok"
 
 
+# ═══════════════════════════════════════════════════════════
+# Resting limit orders (log["pending"])
+# ═══════════════════════════════════════════════════════════
+# Limit modes the analyzer marks executable before the level trades
+# (cron_push_eligible with an entry_price, seedable=False — see analyze_v3
+# `_inject_push_metadata`). Without a resting order they could only ever fill
+# when a cron tick happened to sample the level. Expiry must equal
+# backtest.LIMIT_ORDER_MAX_BARS so paper and backtest model the same order.
+PENDING_ORDER_MODES = ("boundary", "fib0786")
+PENDING_MAX_BARS = 48
+BAR_MINUTES = 30
+_PENDING_ONLY_FIELDS = frozenset({"bars_waited", "last_bar_time", "last_block"})
+
+
+def _is_pending_candidate(setup):
+    """Executable limit setup whose level has not traded yet → rest an order."""
+    return (setup.get("cron_push_eligible") is True
+            and setup.get("seedable") is False
+            and setup.get("entry_mode") in PENDING_ORDER_MODES
+            and setup.get("entry_price") is not None)
+
+
+def _existing_pending(log, key):
+    """Resting order with the same signal key, if any."""
+    if key is None:
+        return None
+    for p in log.get("pending") or []:
+        if p.get("status") == "PENDING" and _trade_signal_key(p) == key:
+            return p
+    return None
+
+
+def _next_pending_id(log, today):
+    prefix = f"P{today}-"
+    max_n = 0
+    for p in list(log.get("pending") or []) + list(log.get("pending_history") or []):
+        pid = str(p.get("pending_id") or "")
+        if pid.startswith(prefix):
+            try:
+                max_n = max(max_n, int(pid[len(prefix):]))
+            except ValueError:
+                continue
+    return f"{prefix}{max_n + 1:02d}"
+
+
+def _resolve_pending(log, order, status, reason, now_iso, **extra):
+    """Move an order out of the book into pending_history (fill-rate record)."""
+    order.update({"status": status, "resolved_time": now_iso, "resolve_reason": reason}, **extra)
+    log.setdefault("pending_history", []).append(order)
+
+
+def _completed_bars(bars, now):
+    """[(bar_dt, raw_open, high, low)] for M30 bars that have fully closed."""
+    out = []
+    for _, row in bars.iterrows():
+        bar_dt = _parse_dt(row.get("datetime"))
+        if bar_dt is None or bar_dt + timedelta(minutes=BAR_MINUTES) > now:
+            continue
+        high = _finite_px(row.get("high"))
+        low = _finite_px(row.get("low"))
+        if high is None or low is None or high < low or low <= 0:
+            continue
+        out.append((bar_dt, _finite_px(row.get("open")), high, low))
+    return sorted(out, key=lambda b: b[0])
+
+
+def _pending_fill_block(log, order, entry, stop, bar_dt, data):
+    """Why a touched order may not fill on this bar, or None.
+
+    Same rules a fresh seed faces, judged against the order's own book; the
+    danger hour is the FILL bar's broker hour (that is when the trade opens).
+    """
+    if not _entry_is_spot(order):
+        return "🚫 掛單來源與現貨唔一致"
+    hour = (bar_dt.hour + _broker_offset(data)) % 24
+    if hour in DANGER_HOURS:
+        return f"🚫 Danger hour {hour:02d}:00 broker"
+    ok, why = discipline_check(_book_view(log, _is_experimental(order)),
+                               order.get("direction"), order.get("lot_size", 0.01),
+                               stop, entry, order.get("atr") or 15)
+    return None if ok else why
+
+
+def _fill_pending(log, order, bar_dt, bar_open, high, low, data_source, now_iso, *, at_tick=False):
+    """Book a touched order: LIVE from the next bar, or CLOSED when the stop also
+    traded on the fill bar (touch-then-break, the backtest's conservative rule —
+    only the stop is checked on the fill bar)."""
+    is_sell = order.get("direction") == "SELL"
+    entry = float(order["entry"])
+    stop = float(order["stop_loss"])
+    day = _hkt_day(_iso_z(bar_dt))
+    trade = {k: v for k, v in order.items() if k not in _PENDING_ONLY_FIELDS}
+    trade.update({
+        "id": _next_trade_id(log, day),
+        "seeded_date": day,
+        # The fill bar is skipped by _simulate_staged_exit (bar <= seed time);
+        # its stop was checked here.
+        "seeded_time": _iso_z(bar_dt),
+        "entry_session": entry_session(bar_dt),
+        "status": "LIVE",
+        "entry_data_source": data_source,
+        "entry_fill_model": "limit_touch",
+        "filled_time": now_iso,
+    })
+    if (high >= stop) if is_sell else (low <= stop):
+        fill = _exit_fill(stop, bar_open, is_sell, is_stop=True, bar_low=low, bar_high=high)
+        r = ((entry - fill) if is_sell else (fill - entry)) / abs(entry - stop)
+        distances = update_excursions((0., 0.), entry, is_sell, high, low,
+                                       bar_open=bar_open, stop_hit=stop, fill_bar=True)
+        trade.update({
+            **excursion_fields(distances, abs(entry - stop)),
+            "status": "CLOSED", "result": "SL", "close_price": quote_price(fill),
+            "pnl_r": round(r, 2), "bars_held": 1, "tp1_hit": False, "tp2_hit": False,
+            "verified": True, "data_source": data_source,
+            "close_data_source": data_source, "close_bar_time": _iso_z(bar_dt),
+            "closed_time": now_iso, "close_note": "stop traded on the fill bar",
+        })
+        log["history"].append(trade)
+        print(f"  🔴 FILL+SL: {trade['id']} {trade['direction']} {trade.get('pattern', '?')} "
+              f"@ {_format_entry(entry)} stopped on the fill bar ({r:+.2f}R)")
+    else:
+        log["trades"].append(trade)
+        print(f"  ✅ Filled: {trade['id']} {trade['direction']} {trade.get('pattern', '?')} "
+              f"limit @ {_format_entry(entry)} (bar {_iso_z(bar_dt)}, order {order.get('pending_id')})")
+    reason = "level touched at a report tick" if at_tick else "level traded"
+    _resolve_pending(log, order, "FILLED", reason, now_iso, trade_id=trade["id"])
+
+
+def _process_pending_orders(log, bars, data, data_source, now=None):
+    """Fill or expire resting orders on completed M30 bars; returns (filled, expired).
+
+    Model = backtest.process_pending_orders: BUY fills when a bar's low reaches
+    the entry (SELL: high), a touched order that discipline refuses stays
+    pending, and PENDING_MAX_BARS evaluated bars without a fill expire it. Bars
+    still forming are skipped so the fill bar's whole range is known. The
+    caller must apply the venue/clock gate first.
+    """
+    orders = [p for p in log.get("pending") or [] if p.get("status") == "PENDING"]
+    if not orders or not _close_venue_confirmed(data_source):
+        return 0, 0
+    now = now or datetime.now(timezone.utc)
+    now_iso = _iso_z(now)
+    rows = _completed_bars(bars, now)
+    first_dt = rows[0][0] if rows else None
+    keep, filled, expired = [], 0, 0
+    for order in orders:
+        is_sell = order.get("direction") == "SELL"
+        entry = _finite_px(order.get("entry"))
+        stop = _finite_px(order.get("stop_loss"))
+        placed = _parse_dt(order.get("placed_time"))
+        if entry is None or stop is None or placed is None or entry == stop:
+            _resolve_pending(log, order, "CANCELLED", "unreadable entry/stop/placed_time", now_iso)
+            continue
+        last = _parse_dt(order.get("last_bar_time")) or placed
+        if first_dt is not None and first_dt > last + timedelta(minutes=BAR_MINUTES):
+            # Bars between the last evaluated one and the window are gone: a
+            # fill there can be neither confirmed nor ruled out.
+            _resolve_pending(log, order, "CANCELLED",
+                             f"bar window starts {_iso_z(first_dt)}, after the last "
+                             f"evaluated bar {_iso_z(last)} — fill unverifiable", now_iso)
+            continue
+        waited = int(order.get("bars_waited") or 0)
+        done = False
+        for bar_dt, bar_open, high, low in rows:
+            if bar_dt <= last:
+                continue
+            last = bar_dt
+            waited += 1
+            order["last_bar_time"] = _iso_z(bar_dt)
+            if (high >= entry) if is_sell else (low <= entry):
+                why = _pending_fill_block(log, order, entry, stop, bar_dt, data)
+                if why is None:
+                    order["bars_waited"] = waited
+                    _fill_pending(log, order, bar_dt, bar_open, high, low, data_source, now_iso)
+                    filled += 1
+                    done = True
+                    break
+                order["last_block"] = why
+            if waited >= PENDING_MAX_BARS:
+                order["bars_waited"] = waited
+                _resolve_pending(log, order, "EXPIRED",
+                                 f"unfilled after {PENDING_MAX_BARS} bars", now_iso)
+                print(f"  ⌛ Expired: {order.get('pending_id')} {order.get('direction')} "
+                      f"{order.get('pattern', '?')} limit @ {entry:.2f}")
+                expired += 1
+                done = True
+                break
+        if not done:
+            order["bars_waited"] = waited
+            keep.append(order)
+    log["pending"] = keep
+    return filled, expired
+
+
+def _new_entry_terms(data, setup, entry, stop):
+    """Recheck new orders only. Existing orders retain the original size and model."""
+    try:
+        controls = EntryControls.from_env()
+        if "entry_controls" in setup:
+            controls = controls.restrict_with(setup["entry_controls"])
+    except ValueError as exc:
+        print(f"  ⛔ 新倉設定無效：{exc}")
+        return None
+
+    def trend(key, fallback):
+        if key not in data:
+            return setup.get(fallback)
+        value = data[key]
+        return value.get("trend") if isinstance(value, dict) else None
+
+    d1, h1 = trend("daily_trend", "d1_trend"), trend("h1_trend", "h1_trend")
+    plan = controls.plan(_norm_dir(setup.get("direction")), entry, stop,
+                         setup.get("recommended_volume", 0.01),
+                         mode=setup.get("entry_mode", "breakout"), d1=d1, h1=h1,
+                         distance=setup.get("breakout_distance_atr"))
+    reason = setup.get("entry_block_reason") or plan.blocked
+    if reason:
+        print(f"  ⏭️  Skip {setup.get('pattern', '?')} — {reason}")
+        return None
+    terms = {"lot_size": plan.lots, "d1_trend": d1, "h1_trend": h1}
+    if controls.metadata():
+        terms.update(entry_controls=controls.metadata(), planned_loss_usd=plan.planned_loss_usd)
+    return terms
+
+
 def seed_trades(data, setups=None):
-    """Create paper trades from analyze_v3 JSON setups (only cron_push_eligible ones)."""
+    """Create paper trades from analyze_v3 JSON setups (only cron_push_eligible ones).
+
+    An executable limit setup whose level has not traded yet
+    (`_is_pending_candidate`) becomes a resting order in log["pending"];
+    check_outcomes fills it when a later bar trades the level.
+    """
     if setups is None:
         setups = [s for s in data.get("setups", []) if s.get("cron_push_eligible") is True]
 
     if not setups:
         print("⏳ No cron_push_eligible setups to seed")
+        return False
+
+    blocked = _quote_block_reason(data)
+    if blocked:
+        print(f"⛔ 唔 seed：{blocked}")
+        return False
+    exit_pin = _report_exit_pin(data)
+    if exit_pin is None:
         return False
 
     if _runtime_danger_blocked(data):
@@ -1689,40 +2111,35 @@ def seed_trades(data, setups=None):
     current_price = data.get("price", 0)
     atr = data.get("atr_30m", 15)
 
-    # ── Pre-check: daily loss limit ──
-    daily_r = _daily_loss_r(log)
-    if daily_r <= -MAX_DAILY_LOSS_R:
-        print(f"🚫 Daily loss limit reached: {daily_r:.1f}R — no new trades today")
+    # ── Pre-check: daily loss limit, per book (discipline_check repeats it) ──
+    book_r = {b: _daily_loss_r(_book_view(log, b)) for b in {_is_experimental(s) for s in setups}}
+    if all(r <= -MAX_DAILY_LOSS_R for r in book_r.values()):
+        print(f"🚫 Daily loss limit reached: {min(book_r.values()):.1f}R — no new trades today")
         return False
 
     new_count = 0
+    placed_count = 0
     skipped = 0
     for s in setups:
-        direction = s["direction"]
-        is_sell = _norm_dir(direction) == "SELL"
+        seedable = _setup_is_seedable(s)
+        resting = not seedable and _is_pending_candidate(s)
 
         # ── Skip setups that aren't seedable (waiting limit/breakout) ──
-        if not _setup_is_seedable(s):
+        if not resting and not seedable:
             continue
 
         # ── Skip if not cron_push_eligible (discipline gate) ──
-        if not s.get("cron_push_eligible", False):
+        if s.get("cron_push_eligible") is not True:
             skipped += 1
             print(f"  ⏭️  Skip {s.get('pattern', '?')} — cron_push_eligible=false")
             continue
-
         # ── Parse entry price ──
         try:
-            entry = _parse_entry_from_setup(s, current_price)
-            if entry is None:
-                continue
-
-            stop = float(s["stop_loss"].replace("$", "").replace(",", ""))
-            tp1 = _setup_price(s, "tp1")
-            tp2 = _setup_price(s, "tp2")
-
-            risk = abs(entry - stop)
-            if risk <= 0:
+            prices = _entry_prices(s, current_price)
+            entry, stop, tp1, tp2 = prices.entry, prices.stop, prices.tp1, prices.tp2
+            is_sell = _norm_dir(s.get("direction")) == "SELL"
+            risk = abs(prices.risk)
+            if not math.isfinite(risk) or risk <= 0:
                 continue
             # Reject a stale setup if the latest report price has already
             # crossed its protective stop.
@@ -1737,8 +2154,9 @@ def seed_trades(data, setups=None):
                 skipped += 1
                 print(f"  ⏭️  Skip {s.get('pattern', '?')} — current price crossed stop")
                 continue
-            rr_tp1 = abs(entry - tp1) / risk
-        except (IndexError, ValueError, AttributeError):
+        except (IndexError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            skipped += 1
+            print(f"  ⏭️  Skip {s.get('pattern', '?')} — invalid setup prices: {exc}")
             continue
 
         pattern = s.get("pattern", "?")
@@ -1756,41 +2174,71 @@ def seed_trades(data, setups=None):
             print(f"  ⏭️  Skip {pattern} {entry_mode} — {why} "
                   f"({prev.get('id')} @ {_format_entry(prev.get('entry'))}); keep existing fill")
             continue
+        # A later quote can touch an order before a complete bar is available.
+        # Fill the ORIGINAL order, not a re-priced setup with a new model/size.
+        resting_order = _existing_pending(log, sig_key)
+        if resting_order:
+            limit = _finite_px(resting_order.get("entry"))
+            sl = _finite_px(resting_order.get("stop_loss"))
+            placed = _parse_dt(resting_order.get("placed_time"))
+            tick = datetime.now(timezone.utc)
+            if (not resting and limit is not None and sl is not None and
+                    placed is not None and _quote_time(data["generated_at"]) > placed and
+                    (limit <= report_price < sl if is_sell else sl < report_price <= limit) and
+                    not _pending_fill_block(log, resting_order, limit, sl, tick, data)):
+                log["pending"].remove(resting_order)
+                _fill_pending(log, resting_order, tick, report_price, report_price, report_price,
+                              "tv", _iso_z(tick), at_tick=True)
+                new_count += 1
+            else:
+                skipped += 1
+                print(f"  ⏭️  Skip {pattern} {entry_mode} — order {resting_order.get('pending_id')} "
+                      f"already resting @ {_format_entry(limit)}")
+            continue
 
-        # ── Discipline guards ──
-        vol = s.get("recommended_volume", 0.01)
-        ok, reason = discipline_check(log, my_dir, vol, stop, entry, atr)
+        # ── Discipline guards (judged against this setup's own book) ──
+        book = _book_view(log, _is_experimental(s))
+        terms = _new_entry_terms(data, s, entry, stop)
+        if terms is None:
+            skipped += 1
+            continue
+        vol = terms["lot_size"]
+        ok, reason = discipline_check(book, my_dir, vol, stop, entry, atr)
         if not ok:
             skipped += 1
             print(f"  {reason} ({pattern})")
             continue
 
         # ── Direction bias log ──
-        dir_count = _consecutive_same_direction(log, my_dir)
+        dir_count = _consecutive_same_direction(book, my_dir)
         if dir_count >= DIR_BIAS_LIMIT:
             print(f"  ⚠️ Direction bias: {dir_count} consecutive {my_dir} — proceed with caution")
 
         if ANTI_STACKING:
-            same_count = _live_same_direction_count(log, my_dir)
+            same_count = _live_same_direction_count(book, my_dir)
             if same_count >= 1:
                 print(f"  ℹ️ Stacking: {same_count} same-direction LIVE + this = {same_count+1} (max {SAME_DIR_MAX_CONCURRENT})")
 
+        now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         trade = {
-            "id": _next_trade_id(log, todays_date),
-            "seeded_date": todays_date,
-            "seeded_time": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-            "status": "LIVE",
             "direction": my_dir,
             "pattern": pattern,
             "confidence": s.get("confidence", "?"),
             "quality": s.get("quality", "?"),
-            "entry": round(entry, 2),
-            "stop_loss": round(stop, 2),
-            "tp1": round(tp1, 2),
-            "tp2": round(tp2, 2),
-            "risk_amount": round(risk, 2),
-            "rr_tp1": round(rr_tp1, 2),
-            "lot_size": vol,
+            "entry": entry,
+            "stop_loss": stop,
+            "stop_price": stop,
+            "tp1": tp1,
+            "tp2": tp2,
+            "tp1_price": tp1,
+            "tp2_price": tp2,
+            "entry_price": entry,
+            "price_decimals": 3,
+            "risk_amount": risk,
+            "risk_usd": stop_risk_usd(entry, stop, vol),
+            "rr_tp1": prices.rr1 if "stop_price" in s else round(abs(entry - tp1) / risk, 4),
+            "rr_tp1_net": prices.net_rr1 if "stop_price" in s else None,
+            **terms,
             "cron_push_eligible": True,
             # 2026-09-24（外審 finding 5）: 記 provenance。seeding 刻意唔受
             # push_suppressed 影響（限價模式唔推送但要照 seed 去累積真 fill
@@ -1798,20 +2246,24 @@ def seed_trades(data, setups=None):
             # 「live 永遠唔推（實驗）」。冇呢個欄位，下游分唔開 —— 任何人將
             # paper 績效讀做 would-be-live 表現，睇到嘅數字都係污染嘅（同
             # backtest 97 單事故同一種病，只係搬咗去 ledger）。
-            # ⚠️ 雙軌統計（live_mirror vs experimental）係 follow-up；呢度先
-            # 保住資料 —— 唔記就永遠冇得補。
+            # 紀律按呢個欄分帳（`_book_view`），報告亦分開兩軌列。
             "push_suppressed": _ledger_push_suppressed(s),
             "quality_grade": s.get("quality", "?"),
             "priority": s.get("priority", 99),
             "counter_trend_severity": s.get("counter_trend_severity", "?"),
             "time_quality": s.get("time_quality", "?"),
+            # Freeze the signal's context, including for a later limit fill.
+            "market_regime": s.get("market_regime") or data.get("market_regime") or UNKNOWN,
+            "efficiency_20": s.get("efficiency_20", data.get("efficiency_20")),
+            "breakout_distance_atr": s.get("breakout_distance_atr"),
             "entry_mode": entry_mode,
             "atr": atr,  # 2026-08-07: needed for trailing-stop simulation in check_outcomes
             # 2026-10-10 review: pin the exit model at SEED time. Without it the
             # exit was re-derived from the environment on every tick, so changing
             # MOMENTUM_HOLD_EXIT retroactively rewrote an already-open trade's
             # outcome and no record said which model produced a booked R.
-            "exit_model": _exit_model_pin(MOMENTUM_HOLD_EXIT, HYBRID_EXIT),
+            "exit_model": exit_pin,
+            "entry_data_source": "tv",
             # 2026-10-10 review: make the entry-fill convention EXPLICIT instead
             # of letting the two paths diverge silently. Live seeding books the
             # setup price (what the report told the operator to enter at);
@@ -1820,14 +2272,27 @@ def seed_trades(data, setups=None):
             "entry_fill_model": "setup_price",
             "signal_price": float(current_price) if current_price else None,
         }
+        if resting:
+            order = {"pending_id": _next_pending_id(log, todays_date),
+                     "placed_date": todays_date, "placed_time": now_iso,
+                     "status": "PENDING", "bars_waited": 0, **trade}
+            log.setdefault("pending", []).append(order)
+            placed_count += 1
+            print(f"  📌 Resting: {order['pending_id']} {my_dir} {pattern} limit @ {_format_entry(entry)} "
+                  f"SL={_format_entry(stop)} TP1={_format_entry(tp1)} vol={vol} (expires after {PENDING_MAX_BARS} bars)")
+            continue
+        trade = {"id": _next_trade_id(log, todays_date), "seeded_date": todays_date,
+                 "seeded_time": now_iso, "entry_session": entry_session(now_iso),
+                 "status": "LIVE", **trade}
         log["trades"].append(trade)
         new_count += 1
         print(f"  ✅ Seeded: {trade['id']} {'SELL' if is_sell else 'BUY'} {s.get('pattern', '?')} "
-              f"@ {entry:.2f} SL={stop:.2f} TP1={tp1:.2f} vol={vol}")
+              f"@ {_format_entry(entry)} SL={_format_entry(stop)} TP1={_format_entry(tp1)} vol={vol}")
 
-    if new_count > 0:
+    if new_count or placed_count:
         save_log(log)
-        print(f"\n📝 Seeded {new_count} paper trade(s), skipped {skipped}")
+        rest = f", {placed_count} resting order(s) placed" if placed_count else ""
+        print(f"\n📝 Seeded {new_count} paper trade(s){rest}, skipped {skipped}")
     else:
         print(f"\n⏳ No new trades seeded (skipped {skipped})")
 
@@ -2049,10 +2514,15 @@ def _stamp_venue_warning(trade, source, reason, lag=None):
 
 
 def check_outcomes(data):
-    """Check all LIVE paper trades against latest bars — hit SL or TP?"""
+    """Check all LIVE paper trades against latest bars — hit SL or TP?
+
+    Resting orders are filled/expired first, so a fill is walked from the bar
+    after it in the same pass.
+    """
     log = load_log()
     live_trades = [t for t in log.get("trades", []) if t.get("status") == "LIVE"]
-    if not live_trades:
+    resting = [p for p in log.get("pending") or [] if p.get("status") == "PENDING"]
+    if not live_trades and not resting:
         print("⏳ No paper trades to check")
         return
 
@@ -2104,6 +2574,12 @@ def check_outcomes(data):
                             f"'{data_source}') — alignment unverified")
     if not venue_ok:
         print(f"⚠️ M30 closes withheld this tick — {venue_reason}")
+    if resting and venue_ok:
+        n_fill, n_exp = _process_pending_orders(log, bars, data, data_source)
+        print(f"  📌 Resting orders: {n_fill} filled, {n_exp} expired, "
+              f"{len(log.get('pending') or [])} still resting")
+    elif resting:
+        print(f"  ⏸️ {len(resting)} resting order(s) not evaluated — {venue_reason}")
 
     still_live = []
     closed = 0
@@ -2112,6 +2588,11 @@ def check_outcomes(data):
         if trade.get("status") != "LIVE":
             # Preserve non-LIVE records (e.g. cancelled, partially closed)
             # rather than silently discarding them.
+            still_live.append(trade)
+            continue
+
+        if not _entry_is_spot(trade):
+            _stamp_venue_warning(trade, data_source, "entry and close venue mismatch", series_lag)
             still_live.append(trade)
             continue
 
@@ -2157,6 +2638,7 @@ def check_outcomes(data):
                                     seed_dt=seed_dt, data_source=data_source,
                                     init_state=init_state,
                                     exit_model=trade.get("exit_model"))
+        path = {k: sim.get(k) for k in ("mfe", "mae", "mfe_r", "mae_r")}
 
         if sim.get("closed"):
             verified = bool(sim.get("verified", True))
@@ -2223,6 +2705,7 @@ def check_outcomes(data):
                 )
                 continue
             trade.update({
+                **path,
                 "status": "CLOSED",
                 "result": sim["result"],
                 "close_price": close_px,
@@ -2254,6 +2737,7 @@ def check_outcomes(data):
             log["history"].append(trade)
             continue
 
+        trade.update(path)
         trade["tp1_hit"] = sim.get("tp1_hit", False)
         trade["tp2_hit"] = sim.get("tp2_hit", False)
         trade["trail_active"] = sim.get("trail_active", False)
@@ -2261,6 +2745,7 @@ def check_outcomes(data):
         trade.pop("venue_warning", None)
         if sim.get("last_bar_time"):
             trade["sim_state"] = {
+                **path,
                 "tp1_hit": sim.get("tp1_hit", False),
                 "tp2_hit": sim.get("tp2_hit", False),
                 "trail_active": sim.get("trail_active", False),
@@ -2281,7 +2766,7 @@ def check_outcomes(data):
         trade["floating_pnl"] = round(floating, 2)
         trade["bars_held"] = sim["bars_held"]
         still_live.append(trade)
-        print(f"  📊 LIVE: {trade['id']} {trade['direction']} entry={entry:.2f} float={floating:+.2f} ({sim['bars_held']} bars)")
+        print(f"  📊 LIVE: {trade['id']} {trade['direction']} entry={_format_entry(entry)} float={floating:+.2f} ({sim['bars_held']} bars)")
 
     # Preserve all records that were not closed during this run, including
     # historical CANCELLED/CLOSED/partially-closed records. Newly closed LIVE
@@ -2298,36 +2783,59 @@ def check_outcomes(data):
 def report_status(data):
     """Print current paper trade status summary."""
     log = load_log()
-    trades = log.get("trades", [])
     history = log.get("history", [])
+    mirror = _book_view(log, False)
+    exp = _book_view(log, True)
+    resting = [p for p in log.get("pending") or [] if p.get("status") == "PENDING"]
+
+    def _live_line(t):
+        direction = t.get("direction", "?")
+        entry = t.get("entry", 0)
+        sl = t.get("stop_loss", 0)
+        tp1 = t.get("tp1", 0)
+        floats = t.get("floating_pnl", 0)
+        pattern = t.get("pattern", "?")
+        bars = t.get("bars_held", 0)
+        return (f"  {t.get('id', '?')} {direction} {pattern} entry={_format_entry(entry)} SL={_format_entry(sl)} "
+                f"TP1={_format_entry(tp1)} float={floats:+.2f} ({bars} bars)")
 
     print("=" * 60)
     print("📋 PAPER TRADE STATUS")
     print("=" * 60)
 
-    if trades:
-        print(f"\n 🔴 LIVE ({len(trades)}):")
-        for t in trades:
-            direction = t.get("direction", "?")
-            entry = t.get("entry", 0)
-            sl = t.get("stop_loss", 0)
-            tp1 = t.get("tp1", 0)
-            floats = t.get("floating_pnl", 0)
-            pattern = t.get("pattern", "?")
-            bars = t.get("bars_held", 0)
-            print(f"  {t.get('id', '?')} {direction} {pattern} entry={entry:.2f} SL={sl:.2f} TP1={tp1:.2f} float={floats:+.2f} ({bars} bars)")
+    live = [t for t in mirror["trades"] if t.get("status") == "LIVE"]
+    exp_live = [t for t in exp["trades"] if t.get("status") == "LIVE"]
+    if live:
+        print(f"\n 🔴 LIVE ({len(live)}):")
+        for t in live:
+            print(_live_line(t))
     else:
         print("\n 🔴 LIVE: none")
+    if exp_live:
+        print(f"\n 🧪 實驗倉 LIVE ({len(exp_live)}) — live 唔會推，唔計入 headline:")
+        for t in exp_live:
+            print(_live_line(t))
+    if resting:
+        print(f"\n 📌 掛單 ({len(resting)}):")
+        for p in resting:
+            tag = "🧪 " if _is_experimental(p) else ""
+            print(f"  {tag}{p.get('pending_id', '?')} {p.get('direction', '?')} {p.get('pattern', '?')} "
+                  f"limit={_format_entry(p.get('entry'))} SL={_format_entry(p.get('stop_loss'))} "
+                  f"({p.get('bars_waited', 0)}/{PENDING_MAX_BARS} bars)")
 
-    if history:
-        trusted = [h for h in history if _counts_toward_r(h)]
+    trusted = list(trusted_closes(mirror))
+    exp_trusted = list(trusted_closes(exp))
+    if history or trusted or exp_trusted:
         total_r = sum(h.get("pnl_r", 0) for h in trusted)
         wins = sum(1 for h in trusted if h.get("pnl_r", 0) > 0)
-        losses = sum(1 for h in trusted if h.get("pnl_r", 0) <= 0)
+        losses = sum(1 for h in trusted if h.get("pnl_r", 0) < 0)
         win_rate = wins / len(trusted) * 100 if trusted else 0
-        unverified_n = len(history) - len(trusted)
+        unverified_n = sum(1 for h in history if not _counts_toward_r(h))
         extra = f" | {unverified_n} UNVERIFIED excluded" if unverified_n else ""
         print(f"\n ✅ CLOSED ({len(trusted)}): {wins}W / {losses}L | win rate: {win_rate:.1f}% | total: {total_r:.1f}R{extra}")
+        if exp_trusted:
+            exp_r = sum(h.get("pnl_r", 0) for h in exp_trusted)
+            print(f" 🧪 實驗倉 CLOSED ({len(exp_trusted)}): total {exp_r:.1f}R — 唔計入上面")
         for h in history[-5:]:  # Last 5
             result = h.get("result", "?")
             direction = h.get("direction", "?")
@@ -2337,20 +2845,53 @@ def report_status(data):
             pattern = h.get("pattern", "?")
             scalp = " ⚠️SCALP" if bars < MIN_HOLDING_BARS else ""
             unv = " ❌UNVERIFIED" if not _counts_toward_r(h) else ""
-            print(f"  {h.get('id', '?')} {result} {direction} {pattern} @ {close:.2f} ({r:+.1f}R, {bars} bars){scalp}{unv}")
+            tag = " 🧪" if _is_experimental(h) else ""
+            print(f"  {h.get('id', '?')} {result} {direction} {pattern} @ {_format_entry(close)} "
+                  f"({r:+.1f}R, {bars} bars){scalp}{unv}{tag}")
     else:
         print("\n ✅ CLOSED: none")
 
-    # ── Daily PnL ──
-    daily_r = _daily_loss_r(log)
+    # ── Daily PnL (each book has its own limit) ──
+    daily_r = _daily_loss_r(mirror)
     print(f"\n 📅 Today PnL: {daily_r:.1f}R (limit: -{MAX_DAILY_LOSS_R}R)")
+    exp_daily = _daily_loss_r(exp)
+    if exp_daily:
+        print(f" 🧪 實驗倉 today: {exp_daily:.1f}R (own limit: -{MAX_DAILY_LOSS_R}R)")
 
     # ── Discipline summary ──
-    consec_loss = _consecutive_losses(log)
-    if consec_loss >= ANTI_MART_LOSS_LIMIT:
-        print(f" ⚠️ {consec_loss} consecutive losses — anti-martingale active (vol capped at 0.01)")
+    for name, book in (("", mirror), ("🧪 實驗倉: ", exp)):
+        consec_loss = _consecutive_losses(book)
+        if consec_loss >= ANTI_MART_LOSS_LIMIT:
+            print(f" ⚠️ {name}{consec_loss} consecutive losses — anti-martingale active (vol capped at 0.01)")
 
     print("=" * 60)
+
+
+def _report_stale_reason(data, now=None):
+    """Why this analyzer JSON is too old to trade on, or None when fresh.
+
+    `_json_path` falls back to the newest file, which after a failed analyzer
+    run is a previous tick's (or day's) report. Fails closed: no readable
+    `generated_at` counts as stale.
+    """
+    raw = data.get("generated_at") if isinstance(data, dict) else None
+    generated = _quote_time(raw)
+    if generated is None:
+        return f"generated_at 缺失或者讀唔到 ({raw!r})"
+    now = now or datetime.now(timezone.utc)
+    age_min = (now - generated).total_seconds() / 60.0
+    if not -1 <= age_min <= MAX_REPORT_AGE_MIN:
+        return (f"報告 generated_at {raw} 距今 {age_min:+.0f} 分鐘"
+                f"（上限 {MAX_REPORT_AGE_MIN:g}，XAUUSD_MAX_REPORT_AGE_MIN）")
+    # Older producers only stamped generated_at. For new reports also verify
+    # the underlying bar: regenerating the JSON cannot revive a frozen feed.
+    if "price_bar_time" in data:
+        stamp = data["price_bar_time"]
+        bar = _quote_time(stamp)
+        if (bar is None or bar > min(generated, now) + timedelta(minutes=1) or
+                now - bar > timedelta(minutes=BAR_MINUTES + MAX_REPORT_AGE_MIN)):
+            return f"M30 報價時間 price_bar_time={stamp!r} 過期或無效"
+    return None
 
 
 def main():
@@ -2367,26 +2908,36 @@ def main():
         print("Run analyze_v3.py --json first.")
         sys.exit(1)
 
-    with open(json_path) as f:
+    with open(json_path, encoding="utf-8") as f:
         data = json.load(f)
 
     if args.check_only:
         check_outcomes(data)
         report_status(data)
     elif args.seed_only:
-        # Re-select eligible at runtime
-        eligible = [s for s in data.get("setups", []) if s.get("cron_push_eligible")]
-        seed_trades(data, eligible)
+        stale = _quote_block_reason(data)
+        if stale:
+            print(f"⛔ 唔 seed：{stale} — {json_path}")
+        else:
+            # Re-select eligible at runtime
+            eligible = [s for s in data.get("setups", []) if s.get("cron_push_eligible")]
+            seed_trades(data, eligible)
         report_status(data)
     elif args.backtest:
         run_backtest(data)
     else:
-        # Full cycle: check first, then seed
+        # Full cycle: check first, then seed. Closes come from fresh M30 bars,
+        # so only the steps that trade at the report's prices need a fresh report.
         check_outcomes(data)
-        eligible = [s for s in data.get("setups", []) if s.get("cron_push_eligible")]
-        seed_trades(data, eligible)
+        stale = _quote_block_reason(data)
+        if stale:
+            print(f"⛔ 唔 seed、唔行馬丁：{stale} — {json_path}")
+        else:
+            eligible = [s for s in data.get("setups", []) if s.get("cron_push_eligible")]
+            seed_trades(data, eligible)
         report_status(data)
-        run_martingale_cycle(data)   # 反彈確認馬丁 paper sim (獨立 state, 2026-09-03)
+        if not stale:
+            run_martingale_cycle(data)   # 反彈確認馬丁 paper sim (獨立 state, 2026-09-03)
 
 
 def _backtest_live_parity_skip(log, s, entry, stop, side, report_price, report_date):
@@ -2418,6 +2969,7 @@ _AFTER_SEED_FIELDS = frozenset({
     "result", "close_price", "pnl_r", "closed_time", "close_time",
     "close_bar_time", "close_data_source", "bars_held", "tp1_hit", "tp2_hit",
     "trail_active", "trail_stop", "sim_state", "floating_pnl", "last_unverified",
+    "mfe", "mae", "mfe_r", "mae_r",
 })
 
 
@@ -2512,6 +3064,14 @@ def run_backtest(data):
         print(f"⚠️ M30 series from '{data_source}' — non-spot venue: backtest refused")
         return
 
+    source = data.get("intraday_source", data.get("data_source"))
+    if source is not None and not _tv_spot_source(source):
+        print(f"⚠️ Non-spot entry report {source!r} — backtest refused")
+        return
+    exit_pin = _report_exit_pin(data)
+    if exit_pin is None:
+        return
+
     setups = data.get("setups", [])
     if not setups:
         print("⏳ No setups in JSON")
@@ -2532,22 +3092,20 @@ def run_backtest(data):
     # The ledger is read AS OF the report: the cron has usually already seeded
     # this very JSON, and that copy must not veto its own backtest.
     log = _ledger_as_of(load_log(), generated_dt)
-    if _runtime_danger_blocked(data):
-        hour = _broker_hour(data)
+    if _runtime_danger_blocked(data, now=seed_dt):
+        hour = _broker_hour(data, now=seed_dt)
         print(f"🚫 Danger hour {hour:02d}:00 broker — backtest blocked (138-sample hard-block)")
         return
-    daily_r = _daily_loss_r(log)
-    if daily_r <= -MAX_DAILY_LOSS_R:
-        print(f"🚫 Daily loss limit reached: {daily_r:.1f}R — backtest blocked")
+    book_r = {b: _daily_loss_r(_book_view(log, b), seed_dt) for b in {_is_experimental(s) for s in setups}}
+    if all(r <= -MAX_DAILY_LOSS_R for r in book_r.values()):
+        print(f"🚫 Daily loss limit reached: {min(book_r.values()):.1f}R — backtest blocked")
         return
 
     for s in setups:
         pattern = s.get("pattern", "?")
-        direction = s.get("direction", "BUY")
-        side = _norm_dir(direction) or "BUY"
         eligible = s.get("cron_push_eligible", False)
 
-        if not eligible:
+        if eligible is not True:
             print(f"  ⏭️  Skip {pattern} — cron_push_eligible=false")
             continue
 
@@ -2556,22 +3114,15 @@ def run_backtest(data):
             continue
 
         try:
-            entry = _parse_entry_from_setup(s, current_price)
-            if entry is None:
-                continue
-            # seed_trades judges the RAW setup entry (shape / crossed stop /
-            # discipline SL floor). Slippage is only the simulated fill, so it
-            # is applied AFTER those checks — applying it first let a setup
-            # whose stop sits 0.10 on the wrong side of the entry pass the
-            # shape check live would have failed (2026-10-11 review).
-            entry_raw = entry
-            stop = float(s["stop_loss"].replace("$", "").replace(",", ""))
-            tp1 = _setup_price(s, "tp1")
-            tp2 = _setup_price(s, "tp2")
-        except (IndexError, ValueError, AttributeError):
+            # Apply slippage only after the same unslipped discipline checks as seeding.
+            prices = _entry_prices(s, current_price)
+            entry_raw, stop, tp1, tp2 = prices.entry, prices.stop, prices.tp1, prices.tp2
+            direction = s["direction"]
+            side = _norm_dir(direction)
+        except (IndexError, KeyError, TypeError, ValueError, AttributeError):
             continue
 
-        if abs(entry_raw - stop) <= 0:
+        if prices.risk == 0:
             continue
 
         # ── Live seeding guards (2026-10-10 review) ──
@@ -2586,20 +3137,24 @@ def run_backtest(data):
             print(f"  ⏭️  Skip {pattern} — {parity_skip} (live parity)")
             continue
 
-        # ── Per-trade discipline check ──
-        vol = s.get("recommended_volume", 0.01)
-        ok, reason = discipline_check(log, side, vol, stop, entry_raw, atr)
+        # ── Per-trade discipline check (own book, same as seed_trades) ──
+        terms = _new_entry_terms(data, s, entry_raw, stop)
+        if terms is None:
+            continue
+        vol = terms["lot_size"]
+        ok, reason = discipline_check(_book_view(log, _is_experimental(s)),
+                                      side, vol, stop, entry_raw, atr, now=seed_dt)
         if not ok:
             print(f"  {reason} ({pattern})")
             continue
 
         # Match backtest adverse entry fill: BUY pays ask, SELL sells bid.
-        entry = entry_raw - SLIPPAGE_TICKS if side == "SELL" else entry_raw + SLIPPAGE_TICKS
+        entry = entry_fill(entry_raw, side)
 
         sim = _simulate_staged_exit(
             bars, entry, stop, tp1, tp2, side, atr, seed_dt=seed_dt,
             data_source=data_source,
-            exit_model=_exit_model_pin(MOMENTUM_HOLD_EXIT, HYBRID_EXIT),
+            exit_model=exit_pin,
         )
         status = sim["result"]
         pnl_r = sim["pnl_r"]
@@ -2607,11 +3162,15 @@ def run_backtest(data):
         verified = bool(sim.get("verified", True))
         scalp = " ⚠️SCALP" if bars_held < MIN_HOLDING_BARS else ""
         unv = "" if verified else " ❌UNVERIFIED"
-        print(f"  {pattern}: {direction} entry={entry:.2f} SL={stop:.2f} TP1={tp1:.2f} → {status} ({pnl_r:+.1f}R, {bars_held} bars){scalp}{unv}")
+        path = (f" MFE/MAE {sim['mfe_r']:.2f}/{sim['mae_r']:.2f}R"
+                if verified and sim.get("mfe_r") is not None else "")
+        print(f"  {pattern}: {direction} entry={_format_entry(entry)} SL={_format_entry(stop)} "
+              f"TP1={_format_entry(tp1)} → {status} ({pnl_r:+.1f}R, {bars_held} bars){path}{scalp}{unv}")
 
         result_record = {
             "pattern": pattern,
             "direction": side,
+            **terms,
             "entry": entry,
             "stop": stop,
             "tp1": tp1,
@@ -2635,13 +3194,15 @@ def run_backtest(data):
             "pattern": pattern,
             "entry_mode": s.get("entry_mode", "breakout"),
             "direction": side,
+            "push_suppressed": _ledger_push_suppressed(s),
             "status": "CLOSED" if really_closed else "LIVE",
             "seeded_time": _iso_z(seed_dt),
             "seeded_date": _report_date(data),
             "pnl_r": pnl_r if really_closed else 0.0,
             "verified": verified,
-            "exit_model": _exit_model_pin(MOMENTUM_HOLD_EXIT, HYBRID_EXIT),
+            "exit_model": exit_pin,
             "entry_fill_model": "setup_price+adverse_slippage",
+            **terms,
             # 2026-10-10 review: the live readers (`_consecutive_losses`,
             # `_last_close_dt`) key off `closed_time`; this record wrote
             # `close_time`, so a simulated close was only ever found through the

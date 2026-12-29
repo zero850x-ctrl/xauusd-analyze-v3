@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xauusd_report as R
@@ -20,6 +21,7 @@ import xauusd_report as R
 _SANDBOX_DIR = tempfile.mkdtemp(prefix="push_history_sandbox_")
 SANDBOX_HISTORY = os.path.join(_SANDBOX_DIR, "push_history.json")
 LIVE_HISTORY = os.path.expanduser(os.path.join(R.REPORT_DIR, "push_history.json"))
+R.REPORT_DIR = _SANDBOX_DIR
 os.environ["XAUUSD_PUSH_HISTORY"] = SANDBOX_HISTORY
 R.HISTORY_LOG = SANDBOX_HISTORY
 # 成個 test run 開頭嘅 live 檔快照 —— run 完一定唔可以變（見 t_live_history_untouched）
@@ -97,7 +99,7 @@ def t_format_b_and_gc():
 
 def t_dedup():
     print("== 去重 ==")
-    hist_path = os.path.join(tempfile.gettempdir(), "push_history_test.json")
+    hist_path = os.path.join(_SANDBOX_DIR, "push_history_test.json")
     R.HISTORY_LOG = hist_path
     if os.path.exists(hist_path):
         os.unlink(hist_path)
@@ -123,15 +125,16 @@ def t_dedup():
 def t_wa_push_write():
     print("== wa_push.txt 寫入 ==")
     d = make_data(push_candidates=[dict(SETUP)])
-    out_lines = R.build_format_a(d, d["push_candidates"])
     with tempfile.TemporaryDirectory() as tmp:
-        R.record_push(d, d["push_candidates"])
-    # main() 嘅寫入由 main 處理；模擬
-    body = "\n".join([out_lines, "", R.build_status(d)])
-    with open("/tmp/wa_push.txt", "w") as f:
-        f.write(body)
-    check("wa_push.txt 寫入", os.path.exists("/tmp/wa_push.txt") and "🚨" in open("/tmp/wa_push.txt").read())
-    os.unlink("/tmp/wa_push.txt")
+        report = os.path.join(tmp, "report.json")
+        message = os.path.join(tmp, "wa_push.txt")
+        with open(report, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        with patch.object(R, "WA_PUSH_FILE", message), \
+                patch.object(sys, "argv", ["report", "--json", report, "--no-send", "--no-dedup"]):
+            R.main()
+        with open(message, encoding="utf-8") as f:
+            check("wa_push.txt 寫入", "🚨" in f.read())
 
 
 def t_martingale():

@@ -209,10 +209,11 @@ def _probe(extra):
     env = dict(os.environ)
     env.update(extra)
     env["REPO"] = HERE
+    env["PYTHONUTF8"] = "1"
     env.pop("MOMENTUM_HOLD_EXIT", None)
     env.pop("EXIT_MODEL", None)
-    p = subprocess.run([sys.executable, "-c", _PROBE],
-                       capture_output=True, text=True, env=env)
+    p = subprocess.run([sys.executable, "-c", _PROBE], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", env=env)
     for line in reversed(p.stdout.splitlines()):
         if line.strip().startswith("{"):
             return json.loads(line.strip())
