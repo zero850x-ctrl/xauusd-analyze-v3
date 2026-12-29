@@ -391,8 +391,8 @@ def _run_bt(setups, ledger=None, price=4300.0, sim=None):
 
     Returns (simulated_calls, discipline_snapshots, stdout). The ledger and the
     sim are injected; `_runtime_danger_blocked` and `discipline_check` are
-    stubbed because both read the WALL CLOCK, which would make this test depend
-    on when it runs. The snapshots are the isolated log as each candidate's
+    stubbed to capture the replay clock and ledger without rejecting fixtures
+    for unrelated reasons. The snapshots are the isolated log as each candidate's
     discipline check saw it.
     """
     import copy
@@ -408,7 +408,8 @@ def _run_bt(setups, ledger=None, price=4300.0, sim=None):
         return dict(sim) if sim else {"closed": False, "result": "LIVE", "pnl_r": 0.0,
                                       "bars_held": 1, "verified": True}
 
-    def fake_discipline(log, direction, volume, sl, entry, atr):
+    def fake_discipline(log, direction, volume, sl, entry, atr, *, now):
+        assert now == gen.replace(microsecond=0), "replay must use the report clock"
         snaps.append(copy.deepcopy(log))
         _DISC_ENTRIES.append(entry)
         return True, "ok"
@@ -423,7 +424,7 @@ def _run_bt(setups, ledger=None, price=4300.0, sim=None):
     pt.load_log = lambda: copy.deepcopy(ledger if ledger is not None
                                         else {"trades": [], "history": []})
     pt._simulate_staged_exit = fake_sim
-    pt._runtime_danger_blocked = lambda d=None: False
+    pt._runtime_danger_blocked = lambda d=None, now=None: False
     pt.discipline_check = fake_discipline
     buf = io.StringIO()
     try:
