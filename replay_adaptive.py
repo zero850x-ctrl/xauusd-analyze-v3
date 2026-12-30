@@ -5,6 +5,8 @@ Keep R13's fresh.both_net tape, two executable legs, early BE and stress gate.
 Compare forecasts before exposure; replay the accepted orders independently.
 """
 
+from __future__ import annotations
+
 from collections import Counter
 from contextlib import redirect_stdout
 from dataclasses import dataclass
