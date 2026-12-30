@@ -133,6 +133,20 @@ def _pending(d, i, times, row, horizon):
         d.resolved_at = i
 
 
+def close_failed_break(t, op, stamp):
+    """An exit committed at the previous close gets the next open, even across a gap."""
+    sign = 1 if t.side == "BUY" else -1
+    t.bars_held += 1
+    move = sign * (op - t.entry_price)
+    t.max_favorable = max(t.max_favorable, move)
+    t.max_adverse = max(t.max_adverse, -move)
+    stop = t.trail_stop if t.trail_active else t.stop_price
+    reason = FAILED_EXIT
+    if sign * (op - stop) <= 0:
+        reason = "Trailing stop" if t.trail_active else "Stop loss"
+    t.close_remaining(quote_price(op - sign * SLIPPAGE_TICKS), stamp, reason)
+
+
 def _manage(d, row, stamp, rule):
     import backtest as bt
 
@@ -140,17 +154,7 @@ def _manage(d, row, stamp, rule):
     high, low, close, atr, op = map(float, row)
     sign = 1 if t.side == "BUY" else -1
     if d.exit_next_open:
-        # The decision was taken on the previous close. Do not inspect this
-        # candle's range or let an untradeable prior close erase an overnight gap.
-        t.bars_held += 1
-        move = sign * (op - t.entry_price)
-        t.max_favorable = max(t.max_favorable, move)
-        t.max_adverse = max(t.max_adverse, -move)
-        stop = t.trail_stop if t.trail_active else t.stop_price
-        reason = FAILED_EXIT
-        if sign * (op - stop) <= 0:
-            reason = "Trailing stop" if t.trail_active else "Stop loss"
-        t.close_remaining(quote_price(op - sign * SLIPPAGE_TICKS), stamp, reason)
+        close_failed_break(t, op, stamp)
     else:
         bt.simulate_trade_on_bar(t, high, low, close, atr, op, exit_date=stamp, trail_after_tp2=rule.tp2)
         if rule.fail and not t.closed and not t.tp1_hit and sign * (close - t.breakout_level) <= 0:

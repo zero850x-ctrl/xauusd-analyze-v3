@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 import replay_brackets as brackets
 import replay_entries as replay
+from replay_wait import close_failed_break
 import walkforward_entry as wf
 import xauusd_entry as entry
 from xauusd_accounting import (CONTRACT_MULTIPLIER, PRICE_SCALE, SLIPPAGE_TICKS, EntryControls,
@@ -89,6 +90,7 @@ class Fill:
     first_bar: int | None = None  # age, entry candle = 1
     contested_stop: float | None = None
     be_exit: bool = False
+    warning_bar: int | None = None  # first completed close back through the frozen level
 
     @property
     def marked(self):
@@ -134,10 +136,17 @@ def _protect(fill, rule, close, sign, be):
     t.trail_stop = tighten_stop(t.stop_price, t.trail_stop, be, is_sell=sign < 0)
 
 
-def simulate(t, rows, times, rule, step):
+def early_return(event, age, close):
+    """R16: only call after the candle's existing barriers have been processed."""
+    return 1 <= age <= entry.WAIT_BARS and event.sign * (close - event.level) <= 0
+
+
+def simulate(t, rows, times, rule, step, *, watch=None):
     """Consume a fresh, sized order. Thirds are path-independent until a leg flattens it."""
     import backtest as bt
 
+    if watch is not None and (rule != "two_early" or watch.index + 1 != t.bar_idx or watch.order != t.side):
+        raise ValueError("Expected the preceding breakout for a two_early order")
     terms = brackets._terms(t)
     if not terms["net_pass"]:
         raise ValueError("TP1 study requires the R9 net opening gate")
@@ -153,6 +162,9 @@ def simulate(t, rows, times, rule, step):
     be = entry_fill(t.entry_price, t.side)  # stop trigger accounts for exit slippage too
     immediate = rule not in ("close_be", "basket_be", "trail_only")
     for i in range(t.bar_idx, len(rows)):
+        if fill.warning_bar is not None:
+            close_failed_break(t, float(rows[i, 3]), times[i])
+            break
         high, low, close, op = map(float, rows[i])
         stop = t.trail_stop if t.trail_active else t.stop_price
         target_in = high >= t.tp1_price if sign > 0 else low <= t.tp1_price
@@ -177,6 +189,8 @@ def simulate(t, rows, times, rule, step):
             fill.be_exit = t.exit_reason == "Trailing stop" and stop == be
             break
         _protect(fill, rule, close, sign, be)
+        if watch is not None and not t.tp1_hit and early_return(watch, t.bars_held, close):
+            fill.warning_bar = t.bars_held
     else:
         bt._mark_open_trades_at_data_end([t], float(rows[-1, 2]), times[len(rows)-1])
 
@@ -188,7 +202,7 @@ def simulate(t, rows, times, rule, step):
     return fill
 
 
-def portfolio(tape, rows, times, start, controls, rule, *, fixed=None):
+def portfolio(tape, rows, times, start, controls, rule, *, fixed=None, watch_indices=()):
     """Sparse next-open replay. A position exiting on bar i still occupies i's open."""
     import backtest as bt
 
@@ -203,7 +217,8 @@ def portfolio(tape, rows, times, start, controls, rule, *, fixed=None):
             t = copy.copy(tape[i][0])
             reason = t.prepare_entry(controls)
             if not reason:
-                fills[i] = simulate(t, rows, times, rule, controls.lot_step)
+                watch = tape[i][1] if i in watch_indices else None
+                fills[i] = simulate(t, rows, times, rule, controls.lot_step, watch=watch)
                 last, end = i, i + t.bars_held - 1
         if reason and i >= start:
             blocked[reason] += 1
